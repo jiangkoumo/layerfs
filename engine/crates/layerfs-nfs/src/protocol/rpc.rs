@@ -261,6 +261,18 @@ pub fn peek_call_key(record: &[u8]) -> Option<(u32, u32, u32)> {
     Some((program, version, procedure))
 }
 
+/// Skips the RPC call header, cred, and verifier without allocating, returning
+/// a [`Reader`] positioned at the procedure arguments.
+pub fn peek_call_body(record: &[u8]) -> Option<((u32, u32, u32), Reader<'_>)> {
+    let key = peek_call_key(record)?;
+    let mut r = Reader::new(&record[24..]);
+    let _cred_flavor = r.u32().ok()?;
+    let _cred_body = r.opaque(400).ok()?;
+    let _verf_flavor = r.u32().ok()?;
+    let _verf_body = r.opaque(400).ok()?;
+    Some((key, r))
+}
+
 /// Decodes the call header; the returned reader is positioned at the arguments.
 pub fn parse_call(record: &[u8]) -> Result<(Call, Reader<'_>), Refused> {
     let mut reader = Reader::new(record);

@@ -253,6 +253,15 @@ impl Kernel {
     pub fn encode(&self, serial: u64) -> Vec<u8> {
         self.handles.encode(serial).to_vec()
     }
+    pub(crate) fn encode_kind(&self, version: u8, id: u64) -> Vec<u8> {
+        self.handles.encode_kind(version, id).to_vec()
+    }
+    pub(crate) fn decode_any(
+        &self,
+        handle: &[u8],
+    ) -> Result<(u8, u64), crate::protocol::handle::HandleError> {
+        self.handles.decode_any(handle)
+    }
     pub(crate) fn table(&self) -> MutexGuard<'_, Table> {
         self.table
             .lock()

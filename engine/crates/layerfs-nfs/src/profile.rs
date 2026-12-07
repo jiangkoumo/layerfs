@@ -20,6 +20,8 @@ pub fn enabled() -> bool {
 
 pub struct Profile {
     nfs_samples: [Mutex<Vec<u32>>; 22],
+    v4_samples: [Mutex<Vec<u32>>; 2],
+    v4_ops: [AtomicU64; 40],
     mount_samples: [Mutex<Vec<u32>>; 6],
     pub phases: Arc<Phases>,
     pub connections_accepted: AtomicU64,
@@ -40,6 +42,8 @@ impl Default for Profile {
     fn default() -> Self {
         Self {
             nfs_samples: std::array::from_fn(|_| Mutex::new(Vec::new())),
+            v4_samples: std::array::from_fn(|_| Mutex::new(Vec::new())),
+            v4_ops: std::array::from_fn(|_| AtomicU64::new(0)),
             mount_samples: std::array::from_fn(|_| Mutex::new(Vec::new())),
             phases: Arc::new(Phases::default()),
             connections_accepted: AtomicU64::new(0),
@@ -86,14 +90,24 @@ impl Profile {
         self.connections_active.fetch_sub(1, Ordering::Relaxed);
     }
 
-    pub fn record_proc(&self, prog: u32, proc_id: u32, started: Instant) {
+    pub fn record_v4_op(&self, op: u32) {
+        if !enabled() {
+            return;
+        }
+        if let Some(slot) = self.v4_ops.get(op as usize) {
+            slot.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    pub fn record_proc(&self, prog: u32, version: u32, proc_id: u32, started: Instant) {
         if !enabled() {
             return;
         }
         let us = started.elapsed().as_micros().min(u32::MAX as u128) as u32;
-        let slot = match prog {
-            program::PROGRAM => self.nfs_samples.get(proc_id as usize),
-            mount::PROGRAM => self.mount_samples.get(proc_id as usize),
+        let slot = match (prog, version) {
+            (program::PROGRAM, program::VERSION) => self.nfs_samples.get(proc_id as usize),
+            (program::PROGRAM, crate::v4::VERSION) => self.v4_samples.get(proc_id as usize),
+            (mount::PROGRAM, _) => self.mount_samples.get(proc_id as usize),
             _ => None,
         };
         if let Some(lock) = slot {
@@ -197,6 +211,23 @@ impl Profile {
                 max,
             );
         }
+        let mut any_v4_op = false;
+        for (op, slot) in self.v4_ops.iter().enumerate() {
+            let n = slot.load(Ordering::Relaxed);
+            if n > 0 {
+                if !any_v4_op {
+                    let _ = writeln!(out, "--- V4 OPS ---");
+                    any_v4_op = true;
+                }
+                let _ = writeln!(
+                    out,
+                    "  op={:<2} ({:<18}) count={}",
+                    op,
+                    v4_op_name(op as u32),
+                    n
+                );
+            }
+        }
         let counts = self.phases.counts();
         let nanos = self.phases.nanos();
         let _ = writeln!(out, "--- VFS PHASES ---");
@@ -222,6 +253,12 @@ impl Profile {
                 .unwrap_or_else(|p| p.into_inner())
                 .clone();
         }
+        if let Some(idx) = crate::v4::PROCEDURES.iter().position(|n| *n == name) {
+            return self.v4_samples[idx]
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone();
+        }
         if let Some(idx) = MOUNT_NAMES.iter().position(|n| *n == name) {
             return self.mount_samples[idx]
                 .lock()
@@ -229,6 +266,49 @@ impl Profile {
                 .clone();
         }
         Vec::new()
+    }
+}
+
+fn v4_op_name(op: u32) -> &'static str {
+    match op {
+        3 => "ACCESS",
+        4 => "CLOSE",
+        5 => "COMMIT",
+        6 => "CREATE",
+        7 => "DELEGPURGE",
+        8 => "DELEGRETURN",
+        9 => "GETATTR",
+        10 => "GETFH",
+        11 => "LINK",
+        12 => "LOCK",
+        13 => "LOCKT",
+        14 => "LOCKU",
+        15 => "LOOKUP",
+        16 => "LOOKUPP",
+        17 => "NVERIFY",
+        18 => "OPEN",
+        19 => "OPENATTR",
+        20 => "OPEN_CONFIRM",
+        21 => "OPEN_DOWNGRADE",
+        22 => "PUTFH",
+        23 => "PUTPUBFH",
+        24 => "PUTROOTFH",
+        25 => "READ",
+        26 => "READDIR",
+        27 => "READLINK",
+        28 => "REMOVE",
+        29 => "RENAME",
+        30 => "RENEW",
+        31 => "RESTOREFH",
+        32 => "SAVEFH",
+        33 => "SECINFO",
+        34 => "SETATTR",
+        35 => "SETCLIENTID",
+        36 => "SETCLIENTID_CONF",
+        37 => "VERIFY",
+        38 => "WRITE",
+        39 => "RELEASE_LOCKOWN",
+        _ => "OTHER",
     }
 }
 

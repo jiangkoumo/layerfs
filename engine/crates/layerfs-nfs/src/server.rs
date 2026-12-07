@@ -81,12 +81,14 @@ impl ExportConfig {
 /// Calls served and time spent, per procedure.
 pub struct Counters {
     nfs: [(AtomicU64, AtomicU64); 22],
+    v4: [(AtomicU64, AtomicU64); 2],
     mount: [(AtomicU64, AtomicU64); 6],
 }
 impl Default for Counters {
     fn default() -> Self {
         Self {
             nfs: std::array::from_fn(|_| Default::default()),
+            v4: std::array::from_fn(|_| Default::default()),
             mount: std::array::from_fn(|_| Default::default()),
         }
     }
@@ -100,10 +102,11 @@ pub struct Count {
 }
 const MOUNT_PROCEDURES: [&str; 6] = ["MNT_NULL", "MNT", "DUMP", "UMNT", "UMNTALL", "EXPORT"];
 impl Counters {
-    fn charge(&self, program: u32, procedure: u32, started: Instant) {
-        let slot = match program {
-            program::PROGRAM => self.nfs.get(procedure as usize),
-            mount::PROGRAM => self.mount.get(procedure as usize),
+    fn charge(&self, program: u32, version: u32, procedure: u32, started: Instant) {
+        let slot = match (program, version) {
+            (program::PROGRAM, program::VERSION) => self.nfs.get(procedure as usize),
+            (program::PROGRAM, crate::v4::VERSION) => self.v4.get(procedure as usize),
+            (mount::PROGRAM, _) => self.mount.get(procedure as usize),
             _ => None,
         };
         if let Some((calls, time)) = slot {
@@ -128,6 +131,7 @@ impl Counters {
         };
         let mut all = rows(&MOUNT_PROCEDURES, &self.mount);
         all.extend(rows(&program::PROCEDURES, &self.nfs));
+        all.extend(rows(&crate::v4::PROCEDURES, &self.v4));
         all
     }
 }
@@ -300,6 +304,7 @@ const MAX_INFLIGHT: usize = 32;
 
 struct Shared {
     kernel: Kernel,
+    v4: crate::v4::V4State,
     /// The WRITE/COMMIT verifier: fresh for every export.
     verifier: [u8; 8],
     config: ExportConfig,
@@ -336,6 +341,7 @@ impl Server {
         );
         let shared = Arc::new(Shared {
             kernel,
+            v4: crate::v4::V4State::new(),
             verifier: fresh_verifier(),
             config,
             counters: Counters::default(),
@@ -483,13 +489,16 @@ fn accept_loop(listener: &TcpListener, shared: &Arc<Shared>) {
         }
     }
 }
-fn is_read_only_nfs(record: &[u8]) -> Option<u32> {
+fn is_read_only_call(record: &[u8]) -> Option<bool> {
+    if let Some(heavy) = crate::v4::is_read_only_call(record) {
+        return Some(heavy);
+    }
     match rpc::peek_call_key(record) {
         Some((
             program::PROGRAM,
             program::VERSION,
             proc @ (0 | 1 | 3 | 4 | 5 | 6 | 16 | 17 | 18 | 19 | 20),
-        )) => Some(proc),
+        )) => Some(matches!(proc, 6 | 16 | 17)),
         _ => None,
     }
 }
@@ -531,7 +540,7 @@ fn connection(mut stream: TcpStream, shared: Arc<Shared>) {
         if shared.stopping.load(Ordering::Acquire) || write_err.load(Ordering::Acquire) {
             break;
         }
-        if let (Some(proc), Some(writer)) = (is_read_only_nfs(&record), writer.as_ref()) {
+        if let (Some(heavy), Some(writer)) = (is_read_only_call(&record), writer.as_ref()) {
             let buffered = records.has_buffered();
             let active = {
                 *inflight
@@ -539,12 +548,11 @@ fn connection(mut stream: TcpStream, shared: Arc<Shared>) {
                     .lock()
                     .unwrap_or_else(|poison| poison.into_inner())
             };
-            let dispatch =
-                matches!(proc, 6 | 16 | 17) || buffered || active > 0 || parallel_window > 0;
+            let dispatch = heavy || buffered || active > 0 || parallel_window > 0;
             if buffered || active > 0 {
                 parallel_window = 16;
-            } else if parallel_window > 0 {
-                parallel_window -= 1;
+            } else {
+                parallel_window = parallel_window.saturating_sub(1);
             }
             if dispatch {
                 {
@@ -638,6 +646,20 @@ fn answer(shared: &Shared, record: &[u8], tickets: &mut Tickets) -> Option<Vec<u
             tickets,
             shared.verifier,
         ),
+        (program::PROGRAM, crate::v4::VERSION) => crate::v4::call(
+            &shared.kernel,
+            &shared.v4,
+            &shared.profile,
+            Policy {
+                read_only: shared.config.read_only,
+            },
+            call.procedure,
+            &call.credentials,
+            &mut arguments,
+            &mut out,
+            tickets,
+            shared.verifier,
+        ),
         (mount::PROGRAM, mount::VERSION) => mount::call(
             &shared.kernel,
             &shared.config.path,
@@ -645,7 +667,7 @@ fn answer(shared: &Shared, record: &[u8], tickets: &mut Tickets) -> Option<Vec<u
             &mut arguments,
             &mut out,
         ),
-        (program::PROGRAM, _) => Err(Accept::ProgramMismatch { low: 3, high: 3 }),
+        (program::PROGRAM, _) => Err(Accept::ProgramMismatch { low: 3, high: 4 }),
         (mount::PROGRAM, _) => Err(Accept::ProgramMismatch { low: 3, high: 3 }),
         _ => Err(Accept::ProgramUnavailable),
     };
@@ -655,9 +677,9 @@ fn answer(shared: &Shared, record: &[u8], tickets: &mut Tickets) -> Option<Vec<u
     };
     shared
         .counters
-        .charge(call.program, call.procedure, started);
+        .charge(call.program, call.version, call.procedure, started);
     shared
         .profile
-        .record_proc(call.program, call.procedure, started);
+        .record_proc(call.program, call.version, call.procedure, started);
     Some(reply)
 }

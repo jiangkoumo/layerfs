@@ -2,34 +2,35 @@
 
 > **Status:** Current architecture guide for LayerFS 2.0.0; maintained with the source.
 
-The loopback NFSv3 route of [Kernel routes](README.md), used by the macOS `host` platform.
+The loopback NFS route of [Kernel routes](README.md), used by the macOS `host` platform.
 
 | | |
 | --- | --- |
 | Source | [`layerfs-nfs/src`](../../../../engine/crates/layerfs-nfs/src), daemon side [`nfs/export.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/nfs/export.rs) |
 
-`layerfs-nfs` serves one mounted Workspace as an NFSv3 export on a loopback
-TCP port, over the same mount ports FUSE uses. XDR, RPC record marking, NFS
-and MOUNT are written over `std::net` with no third-party dependency and no
+`layerfs-nfs` serves one mounted Workspace as an NFSv3 and NFSv4.0 (RFC 7530) export on a loopback
+TCP port, over the same mount ports FUSE uses. XDR, RPC record marking, NFSv3,
+NFSv4.0 (`v4/`) and MOUNT are written over `std::net` with no third-party dependency and no
 platform `cfg` ([`lib.rs`](../../../../engine/crates/layerfs-nfs/src/lib.rs)).
-The daemon starts it and has the host's own NFS client mount it.
+The daemon starts it and has the host's own NFS client mount it (`vers=3` by default; `layerfs-nfs` also serves RFC 7530 NFSv4.0 with `namedattr` on the same TCP port).
 
 ## Server (`server.rs`, `kernel.rs`, `read.rs`, `block.rs`)
 
 ```text
  host NFS client (mount_nfs on macOS)
-      | TCP 127.0.0.1:<port>   MOUNT 100005 v3, NFS 100003 v3
+      | TCP 127.0.0.1:<port>   MOUNT 100005 v3, NFS 100003 v3 & v4.0
  +----v-----------------------------------------------------------+
  | Server                                                         |
  |  thread layerfs-nfs-accept                                     |
  |  thread layerfs-nfs-connection (one per TCP connection)        |
- |    Records::read -> inline or worker pool (read-only NFSv3)    |
+ |    Records::read -> inline or worker pool (read-only v3/v4)    |
  |    mutating calls drain in-flight reads -> strict arrival order|
  |    answer(call) -> write_record -> Tickets::replied            |
  |  thread layerfs-nfs-worker-* (lazy bounded pool, 4..=8)        |
  |  Kernel (synthetic kernel, shared by all connections)          |
  |    lookups, parents, files, directories, silly names,          |
  |    verifiers, names, refreshing;  Companions (AppleDouble)     |
+ |  V4State (NFSv4.0 clients, open stateids, bounded named attrs) |
  +----+-----------------------------------------------------------+
       | MountServices::request(&Fence) -> RequestServices
  daemon Mounted -> Workspace owner jobs, Store readers
@@ -61,7 +62,7 @@ read-only export answers each changing procedure `NFS3ERR_ROFS`
 | Not a call, or undecodable header | No reply | [`rpc.rs`](../../../../engine/crates/layerfs-nfs/src/protocol/rpc.rs) |
 | `rpcvers != 2` | `MSG_DENIED` / `RPC_MISMATCH` 2..2 | [`rpc.rs`](../../../../engine/crates/layerfs-nfs/src/protocol/rpc.rs) |
 | Flavor not `AUTH_NONE`/`AUTH_UNIX`, bad body, or more than 16 groups | `MSG_DENIED` / `AUTH_ERROR` `AUTH_TOOWEAK` | [`rpc.rs`](../../../../engine/crates/layerfs-nfs/src/protocol/rpc.rs) |
-| Unknown program; wrong version | `PROG_UNAVAIL`; `PROG_MISMATCH` 3..3 | [`server.rs`](../../../../engine/crates/layerfs-nfs/src/server.rs) |
+| Unknown program; wrong version | `PROG_UNAVAIL`; `PROG_MISMATCH` 3..4 (NFS) / 3..3 (MOUNT) | [`server.rs`](../../../../engine/crates/layerfs-nfs/src/server.rs) |
 | Unknown procedure; bad arguments | `PROC_UNAVAIL`; `GARBAGE_ARGS` | [`program.rs`](../../../../engine/crates/layerfs-nfs/src/procedures/program.rs) |
 | Record over `RECORD_LIMIT` (2 MiB) | Read error; the connection ends | [`rpc.rs`](../../../../engine/crates/layerfs-nfs/src/protocol/rpc.rs) |
 
@@ -90,8 +91,8 @@ does, and the bytes already received stay buffered.
 
 | Decode result | When | Status |
 | --- | --- | --- |
-| serial | length 25, version 1, owner matches, serial non-zero, tag matches | — |
-| `HandleError::Bad` | wrong length, version or tag; serial 0 | `NFS3ERR_BADHANDLE` |
+| serial | length 25, version 1 (inode), version 2 (`AttrDir`), or version 3 (`NamedAttr`, NFSv4 only), owner matches, id non-zero, tag matches | — |
+| `HandleError::Bad` | wrong length, version (v3 accepts version 1 only) or tag; serial 0 | `NFS3ERR_BADHANDLE` / `NFS4ERR_BADHANDLE` |
 | `HandleError::Stale` | owner of an earlier engine mount | `NFS3ERR_STALE` |
 | collected regular file or symlink | The validated serial is reacquired against the current view if it still has a namespace link. A removed serial is stale | `NFS3ERR_STALE` |
 | collected directory | Its remembered name is looked up again, parent first. A different serial or an absent entry is stale | `NFS3ERR_STALE` |
@@ -392,7 +393,7 @@ or container, where the environment is passed differently.
 
 Client options are the daemon's `Mounter::host`. macOS:
 `vers=3,tcp,port={port},mountport={port},locallocks,nfc,noatime,actimeo=60,rsize=262144,wsize=262144,dsize=131072,readahead=64,soft,intr,dumbtimer,timeo=300,retrans=6,mutejukebox,nobrowse`
-(`rsize`/`wsize` are `TRANSFER_WINDOW`); elsewhere
+(`rsize`/`wsize` are `TRANSFER_WINDOW`; `layerfs-nfs` also serves RFC 7530 NFSv4.0 with `namedattr` in bounded export memory [`v4/state.rs`](../../../../engine/crates/layerfs-nfs/src/v4/state.rs) on the same port); elsewhere
 `vers=3,proto=tcp,port={port},mountport={port},mountproto=tcp,nolock,actimeo=60`
 ([`export.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/nfs/export.rs)).
 An NFS ready receipt has `abi_major == 0` and its `mount_id` is the port.

@@ -23,6 +23,7 @@ pub(crate) mod procedures;
 pub mod profile;
 pub mod protocol;
 mod server;
+pub(crate) mod v4;
 
 pub use kernel::Released;
 pub use procedures::program::TRANSFER_WINDOW;
