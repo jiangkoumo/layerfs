@@ -107,9 +107,11 @@ impl ApfsCache {
     }
 
     /// True when the macOS APFSX toolchain is present and not disabled via
-    /// `LAYERFS_MACOS_ROUTE=nfs`.
+    /// `LAYERFS_MACOS_ROUTE=nfs` or `=fskit`.
     pub(crate) fn available() -> bool {
-        if std::env::var(ROUTE_ENV).is_ok_and(|v| v.eq_ignore_ascii_case("nfs")) {
+        if std::env::var(ROUTE_ENV)
+            .is_ok_and(|v| v.eq_ignore_ascii_case("nfs") || v.eq_ignore_ascii_case("fskit"))
+        {
             return false;
         }
         Path::new(NEWFS_APFS).is_file()

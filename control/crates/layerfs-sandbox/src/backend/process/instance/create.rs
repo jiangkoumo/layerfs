@@ -234,13 +234,13 @@ fn prepare(paths: &LocalPaths, config: &[u8], mount_home: Option<&Path>) -> io::
 
 #[cfg(target_os = "macos")]
 fn prestage_apfs_devices(sandbox_dir: &Path, env_vars: &[(String, String)]) {
+    // `nfs` and `fskit` both serve the loopback NFSv3 export: no APFSX device.
+    let export = |v: &str| v.eq_ignore_ascii_case("nfs") || v.eq_ignore_ascii_case("fskit");
     let route_is_nfs = env_vars
         .iter()
         .find(|(k, _)| k == "LAYERFS_MACOS_ROUTE")
-        .map(|(_, v)| v.eq_ignore_ascii_case("nfs"))
-        .unwrap_or_else(|| {
-            std::env::var("LAYERFS_MACOS_ROUTE").is_ok_and(|v| v.eq_ignore_ascii_case("nfs"))
-        });
+        .map(|(_, v)| export(v))
+        .unwrap_or_else(|| std::env::var("LAYERFS_MACOS_ROUTE").is_ok_and(|v| export(&v)));
     if route_is_nfs {
         return;
     }

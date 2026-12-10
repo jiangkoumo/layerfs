@@ -14,6 +14,13 @@ pub const NFS_MOUNT: &str = "LAYERFS_NFS_MOUNT";
 pub const NFS_UNMOUNT: &str = "LAYERFS_NFS_UNMOUNT";
 pub const NFS_FORCE: &str = "LAYERFS_NFS_FORCE";
 pub const NFS_FLUSH: &str = "LAYERFS_NFS_FLUSH";
+/// `LAYERFS_MACOS_ROUTE=fskit`: the export is mounted through the LayerFSKit
+/// FSKit module (`lfskit`, a user-space NFSv3 client of the same export)
+/// instead of the kernel NFS client. Everything else is the NFS route.
+pub const MACOS_ROUTE: &str = "LAYERFS_MACOS_ROUTE";
+/// The FSKit sources' folder in the daemon's own directory: one empty folder
+/// per export, named by its port, made by the mount helper.
+pub const FSKIT: &str = "fskit";
 /// The NFS companions' scratch folder in the daemon's own directory.
 pub const SPILL: &str = "appledouble";
 
@@ -59,13 +66,26 @@ pub(super) fn assemble_export(setup: &DaemonSetup) -> std::io::Result<Option<Arc
     if !mounts.is_dir() {
         std::fs::create_dir(mounts)?;
     }
-    let mut mounter = Mounter::host();
+    // The companions' scratch lives in the daemon's own directory, which
+    // holds the Overlay's, beside `fusectl` on the FUSE route (D5): the
+    // mount home may be shared with other daemons.
+    let own = Path::new(&setup.overlay)
+        .parent()
+        .and_then(Path::parent)
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "Overlay parent"))?;
+    let fskit = cfg!(target_os = "macos")
+        && std::env::var(MACOS_ROUTE).is_ok_and(|route| route.eq_ignore_ascii_case("fskit"));
+    let mut mounter = if fskit {
+        Mounter::fskit(&own.join(FSKIT))
+    } else {
+        Mounter::host()
+    };
     let helper = |name: &str| {
         std::env::var(name)
             .ok()
             .and_then(|line| Helper::words(&line))
     };
-    let mut nfs_override = false;
+    let mut nfs_override = fskit;
     if let Some(mount) = helper(NFS_MOUNT) {
         mounter.mount = mount;
         nfs_override = true;
@@ -88,13 +108,6 @@ pub(super) fn assemble_export(setup: &DaemonSetup) -> std::io::Result<Option<Arc
         setup.command_gid,
         mounter,
     );
-    // The companions' scratch lives in the daemon's own directory, which
-    // holds the Overlay's, beside `fusectl` on the FUSE route (D5): the
-    // mount home may be shared with other daemons.
-    let own = Path::new(&setup.overlay)
-        .parent()
-        .and_then(Path::parent)
-        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "Overlay parent"))?;
     config.spill_root = own.join(SPILL);
     #[cfg(target_os = "macos")]
     if !nfs_override && crate::workspace::apfs::ApfsCache::available() {

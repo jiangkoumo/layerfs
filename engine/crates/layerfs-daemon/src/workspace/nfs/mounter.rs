@@ -93,6 +93,30 @@ impl Mounter {
     }
 }
 
+impl Mounter {
+    /// The LayerFSKit FSKit module (`lfskit`) as the export's client on
+    /// macOS: its source is `<sources>/<port>`, which the module reads as the
+    /// export's port. The folder is made by the mount helper itself (the port
+    /// is known only then); unmount, forced unmount and flush are the host's.
+    pub fn fskit(sources: &Path) -> Self {
+        let source = sources.join("{port}").to_string_lossy().into_owned();
+        let words = |words: &[&str]| Helper(words.iter().map(|w| (*w).to_owned()).collect());
+        Self {
+            mount: words(&[
+                "/bin/sh",
+                "-c",
+                "/bin/mkdir -p \"$1\" && exec /sbin/mount -F -t lfskit -o nobrowse \"$1\" \"$2\"",
+                "lfskit-mount",
+                &source,
+                "{dir}",
+            ]),
+            unmount: words(&["/sbin/umount", "{dir}"]),
+            force: words(&["/sbin/umount", "-f", "{dir}"]),
+            flush: None,
+        }
+    }
+}
+
 /// The export volume's own flush on macOS. A failed `sync_volume_np` refuses
 /// the Commit, as a failed flush helper does: `sync(2)` may return before the
 /// writes are flushed, so it cannot stand in for the waited flush.

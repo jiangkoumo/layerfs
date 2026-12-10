@@ -50,7 +50,9 @@ chooses it, attaches it and tears it down. The route per platform is the
 generated from [`support.rs`](../../../../control/crates/layerfs-machine/src/table/support.rs):
 `"nfs"` for the macOS `host` platform only (served in-kernel via the native
 Case-Sensitive APFS sparse-raw CoW backend by default, or loopback NFSv3 when
-`LAYERFS_MACOS_ROUTE=nfs` or `LAYERFS_NFS_*` helper overrides are set); `"fuse"`
+`LAYERFS_MACOS_ROUTE=nfs` or `LAYERFS_NFS_*` helper overrides are set, or the
+same NFSv3 export through the experimental LayerFSKit FSKit module when
+`LAYERFS_MACOS_ROUTE=fskit`); `"fuse"`
 for macOS docker, apple-container and lima and for Linux `host` and docker;
 `null` (unsupported) for every other row, Windows included
 ([Control: Machines](../../control/machines/README.md)). A daemon launched for
@@ -61,8 +63,8 @@ user through `fusermount3` ([FUSE](fuse.md#the-fuse-user-route-fusermountrs)).
 
 On macOS `host`, `ExportServing` defaults to a native Case-Sensitive APFS
 (`APFSX`) DiskImages2 CoW route when `/sbin/newfs_apfs`, `/sbin/mount_apfs`, and
-`/usr/bin/hdiutil` are present and neither `LAYERFS_MACOS_ROUTE=nfs` nor any
-`LAYERFS_NFS_*` helper override is configured:
+`/usr/bin/hdiutil` are present and neither `LAYERFS_MACOS_ROUTE=nfs` (or
+`=fskit`) nor any `LAYERFS_NFS_*` helper override is configured:
 
 - **In-process DiskImages2 attach & `mount(2)`/`MNT_UPDATE` (`image.rs`,
   `pool.rs`, `layerfs-os/process/darwin.rs`):** Virtual disk images attach
@@ -88,7 +90,7 @@ On macOS `host`, `ExportServing` defaults to a native Case-Sensitive APFS
   `synth_template.rs`, `lazy_http.rs`, `service.rs`):**
   - **Pre-staged Sandbox block devices (`layerfs-sandbox` `process/instance/create.rs`,
     `pool.rs`, `image.rs`):** When `<machine>/apfs-cache/template-16k.raw`
-    already exists and `LAYERFS_MACOS_ROUTE != nfs`, `Local::create_environment`
+    already exists and `LAYERFS_MACOS_ROUTE` is neither `nfs` nor `fskit`, `Local::create_environment`
     pre-stages `<sandbox>/apfs-pre/pool-1.raw` (`pre-16k.meta`, attached 16 KiB
     pool container) and `<sandbox>/apfs-pre/ws-0.raw` (`pre-tiny16k.meta`,
     attached 16 KiB standalone workspace container) in parallel via
@@ -190,6 +192,30 @@ On macOS `host`, `ExportServing` defaults to a native Case-Sensitive APFS
   (`reclaim_work`) and `layerfs-sandbox` crash cleanup eject any leftover
   `apfs-pre/` and `apfs/` (`image-path` and `shadow-path`) devices before
   removing folders.
+
+### macOS FSKit client of the NFSv3 export (`LAYERFS_MACOS_ROUTE=fskit`, experimental)
+
+`LAYERFS_MACOS_ROUTE=fskit` keeps everything of the loopback NFSv3 route
+(export, Overlay, status, flush, Commit, unmount) and replaces only the
+client: `Mounter::fskit` ([`mounter.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/nfs/mounter.rs))
+mounts `<daemon>/fskit/<port>` with `/sbin/mount -F -t lfskit -o nobrowse`
+(the helper makes that empty folder; the module reads the export's port from
+its last component), and unmount and forced unmount are `/sbin/umount`. The
+module is the LayerFSKit FSKit (`FSUnaryFileSystem`, macOS 27 handler API)
+app extension in [`tools/macos-fskit/`](../../../../tools/macos-fskit/README.md),
+a user-space NFSv3 client (MOUNT + NFS v3 over loopback TCP, a connection
+pool, 256 KiB READ/WRITE windows issued concurrently, write-back kernel data
+cache). It is not built by Cargo: it is built ad hoc signed, installed in
+`/Applications`, and must be turned on by the user in System Settings after
+every install. Extended attributes live in the module for the export's
+lifetime and are never committed, as the kernel NFS client's AppleDouble
+companions live in the export only; the module refuses to create the root
+`.fseventsd`. The route disables APFSX (`ApfsCache::available` and Sandbox
+`apfs-pre/` staging treat it as `nfs`). Measured on macOS 27.2.1 it is slower
+than both the NFSv3 and APFSX routes for metadata (each FSKit upcall goes
+through `fskitd`, about 56–77 µs before any export work), and `fskitd` was
+observed to stop launching the module after an unmount until it was
+restarted; it is an evaluation route, never a default.
 
 ## What it does
 
@@ -308,6 +334,7 @@ stable media.
 | NFS record and WRITE | `RECORD_LIMIT` 2 MiB per RPC record; `WRITE_LIMIT` 1 MiB per WRITE call | [`rpc.rs`](../../../../engine/crates/layerfs-nfs/src/protocol/rpc.rs), [`mutation.rs`](../../../../engine/crates/layerfs-nfs/src/procedures/mutation.rs) |
 | NFS synthetic kernel | 65,536 lookup references (default), 1,024 file and 256 directory descriptors | [`references.rs`](../../../../engine/crates/layerfs-nfs/src/kernel/references.rs) |
 | Application WAL SQLite database in an NFS Workspace (macOS) | Supported natively on the default macOS APFSX route; on the loopback NFS fallback (`LAYERFS_MACOS_ROUTE=nfs`), first query fails `SQLITE_CANTOPEN` (14) — convert to `journal_mode=DELETE` before import | [NFS](nfs.md) |
+| FSKit route (`LAYERFS_MACOS_ROUTE=fskit`) | Needs the LayerFSKit module installed and turned on; otherwise mount fails `exit status: 69: mount: Unable to invoke task` and the Workspace stays bound. `fskitd` may stop launching the module after an unmount (seen twice on macOS 27.2.1); mounts then hang until the helper is killed at `HELPER_WAIT` | [`mounter.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/nfs/mounter.rs), [`tools/macos-fskit/`](../../../../tools/macos-fskit/README.md) |
 | FUSE route outside Linux | `attributes`, `mount`, `request` and `session` build on Linux only | [`lib.rs`](../../../../engine/crates/layerfs-fuse/src/lib.rs) |
 
 ## Demonstration
