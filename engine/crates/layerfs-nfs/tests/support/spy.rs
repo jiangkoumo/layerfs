@@ -53,6 +53,7 @@ pub struct Watch {
     /// One directory window that, once read, waits before the export sees it.
     pub pause_directory: Mutex<Option<PauseMutation>>,
     pub obscure_file_close: AtomicBool,
+    pub panic_next_read: AtomicBool,
     pub file_closes: Mutex<Vec<u64>>,
     /// Store readers a request took for a base demand: at most one per reply,
     /// never one per listed name.
@@ -151,6 +152,9 @@ impl RequestServices for Request {
         offset: u64,
         length: u32,
     ) -> ServiceFuture<'_, ServiceReply<Arc<KernelWindow>>> {
+        if self.watch.panic_next_read.swap(false, Ordering::AcqRel) {
+            panic!("injected read_visit panic");
+        }
         self.watch.reads.lock().unwrap().push((offset, length));
         let pause = self.watch.pause_read.lock().unwrap().take();
         if let Some(pause) = pause {
