@@ -424,9 +424,6 @@ impl Kernel {
         let stat = published.stat.ok_or(Status::ServerFault)?;
         self.entry_taken(&stat, parent, name);
         self.name_added(parent, name);
-        if self.refuses_apple_double() {
-            self.table().mkdir_clean_dirs.insert(stat.serial);
-        }
         Ok((stat, published.wcc[0].clone()))
     }
     /// The silly-named serial `name` denotes in `parent`, if any.

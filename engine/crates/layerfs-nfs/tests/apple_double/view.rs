@@ -5,7 +5,7 @@
 use crate::client;
 use crate::rig;
 use crate::spy;
-use client::{Client, How, Set, ACCES, EXIST, NOENT};
+use client::{Client, How, Set, ACCES, EXIST, NOENT, NOTDIR};
 use std::{fs, net::TcpListener, path::PathBuf, sync::atomic::Ordering, sync::Arc, time::Duration};
 
 const UID: u32 = 501;
@@ -170,4 +170,34 @@ fn mkdir_clean_dirs_skips_view_lookup_until_installed() {
     let (_, outstanding) = rig.stop(released);
     assert_eq!(outstanding, 0);
     drop(fs::remove_dir_all(&base));
+}
+
+#[test]
+fn symlink_is_not_a_directory_for_apple_double_lookup() {
+    let base = temp("symlink-parent");
+    let tree = base.join("tree");
+    drop(fs::remove_dir_all(&base));
+    fs::create_dir_all(&tree).unwrap();
+    let rig = rig::Rig::new(&tree, &base.join("rig"), Duration::from_secs(30));
+    let server = rig.export(TcpListener::bind("127.0.0.1:0").unwrap(), UID, GID, false);
+    let mut c = Client::connect(server.local_addr(), UID, GID);
+    let root = c.mnt("/");
+    let link = c.symlink(&root, b"link", b"target").unwrap();
+    let ordinary = c.lookup(&link.handle, b"absent").map(|_| ());
+    let companion = c.lookup(&link.handle, b"._absent").map(|_| ());
+    let file = c.touch(&root, b"file", 0o644).unwrap();
+    let file_ordinary = c.lookup(&file.handle, b"absent").map(|_| ());
+    let file_companion = c.lookup(&file.handle, b"._absent").map(|_| ());
+    drop(c);
+    let released = server.stop();
+    let (_, outstanding) = rig.stop(released);
+    drop(fs::remove_dir_all(&base));
+    assert_eq!(outstanding, 0);
+    assert_eq!(ordinary, Err(NOTDIR));
+    assert_eq!(
+        companion, ordinary,
+        "symlink parent must return NOTDIR for ._ lookup, matching ordinary lookup"
+    );
+    assert_eq!(file_ordinary, Err(NOTDIR));
+    assert_eq!(file_companion, file_ordinary);
 }
