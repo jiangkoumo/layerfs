@@ -11,6 +11,7 @@ use crate::{
     port::PublishedPack,
 };
 use layerfs_content::{ObjectId, ObjectRole};
+use std::sync::{Arc, OnceLock};
 
 pub(crate) struct Member {
     pub(crate) id: ObjectId,
@@ -39,8 +40,24 @@ struct Queue {
     rows: usize,
 }
 pub(crate) struct Sealed {
-    pub(crate) pack: PublishedPack,
+    pack_id: i64,
+    domain: PackDomain,
+    body: Arc<Vec<u8>>,
+    published: OnceLock<PublishedPack>,
     pub(super) members: Vec<(ObjectLocation, Member)>,
+}
+impl Sealed {
+    pub(crate) const fn pack_id(&self) -> i64 {
+        self.pack_id
+    }
+    pub(crate) fn body(&self) -> &Arc<Vec<u8>> {
+        &self.body
+    }
+    /// Returns the SHA-256-sealed pack, sealing on demand if not yet sealed in batch.
+    pub(crate) fn published(&self) -> &PublishedPack {
+        self.published
+            .get_or_init(|| PublishedPack::seal(self.pack_id, self.domain, Arc::clone(&self.body)))
+    }
 }
 pub(crate) struct Packer {
     pub(crate) groups: [Group; 4],
@@ -257,13 +274,8 @@ impl Packer {
         *next = next
             .checked_add(1)
             .ok_or(StorageError::Integrity("pack id overflow"))?;
-        let body = assemble_consuming(lane, groups)?;
-        // The one SHA-256 of these bytes; Persistence trusts it.
-        let pack = PublishedPack::seal(
-            pack_id,
-            PackDomain::for_lane(lane),
-            std::sync::Arc::new(body),
-        );
+        let body = Arc::new(assemble_consuming(lane, groups)?);
+        let domain = PackDomain::for_lane(lane);
         let mut members = Vec::new();
         for (group_number, group) in member_groups.into_iter().enumerate() {
             for (record_number, member) in group.into_iter().enumerate() {
@@ -281,7 +293,55 @@ impl Packer {
                 ));
             }
         }
-        self.ready.push(Sealed { pack, members });
+        self.ready.push(Sealed {
+            pack_id,
+            domain,
+            body,
+            published: OnceLock::new(),
+            members,
+        });
+        Ok(())
+    }
+    /// Seals all unhashed ready packs before publication across bounded scoped threads.
+    pub(crate) fn seal_ready_parallel(&self) -> StorageResult<()> {
+        let mut total_bytes = 0usize;
+        let unsealed: Vec<&Sealed> = self
+            .ready
+            .iter()
+            .filter(|sealed| sealed.published.get().is_none())
+            .inspect(|sealed| total_bytes = total_bytes.saturating_add(sealed.body.len()))
+            .collect();
+        if unsealed.len() >= 2 && total_bytes >= crate::policy::GROUP_LIMIT {
+            let workers = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(4)
+                .clamp(2, 6)
+                .min(unsealed.len());
+            let chunk_size = unsealed.len().div_ceil(workers);
+            std::thread::scope(|scope| -> StorageResult<()> {
+                let mut chunks = unsealed.chunks(chunk_size);
+                let first = chunks.next();
+                for (idx, slice) in chunks.enumerate() {
+                    std::thread::Builder::new()
+                        .name(format!("layerfs-pack-seal-{}", idx + 1))
+                        .spawn_scoped(scope, move || {
+                            for sealed in slice {
+                                let _ = sealed.published();
+                            }
+                        })
+                        .map_err(StorageError::Io)?;
+                }
+                if let Some(slice) = first {
+                    for sealed in slice {
+                        let _ = sealed.published();
+                    }
+                }
+                Ok(())
+            })?;
+        }
+        for sealed in &self.ready {
+            let _ = sealed.published();
+        }
         Ok(())
     }
 }

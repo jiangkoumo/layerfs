@@ -1,11 +1,7 @@
 //! One export on one loopback TCP listener: MOUNT and NFS on the same port.
 //!
-//! Each accepted connection is served by its own thread, one call at a time,
-//! in arrival order. A call's reply is written first; only after that single
-//! send attempt returned are the publication tickets of the mutations it
-//! decided released (see [`crate::kernel::mutation::Tickets`]). Stop closes the listener and every connection, joins
-//! their threads and only then gives back the synthetic kernel's holdings,
-//! so no call is running when references are released.
+//! Read-only calls may run concurrently on a bounded worker pool; mutating calls
+//! drain in-flight reads and release publication tickets only after the reply is sent.
 use crate::{
     kernel::{mutation::Tickets, Kernel, Released},
     procedures::{
@@ -17,14 +13,15 @@ use crate::{
 use layerfs_overlay::KernelMount;
 use layerfs_vfs::ports::mount::MountServices;
 use std::{
+    collections::VecDeque,
     io,
     net::{Shutdown, SocketAddr, TcpListener, TcpStream},
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
-        Arc, Mutex,
+        Arc, Condvar, Mutex,
     },
     thread::{self, JoinHandle},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 /// What the export shows and allows.
@@ -161,12 +158,189 @@ impl Refresher {
     }
 }
 
+struct Job {
+    shared: Arc<Shared>,
+    record: Vec<u8>,
+    writer: Arc<Mutex<TcpStream>>,
+    write_err: Arc<AtomicBool>,
+    inflight: Arc<(Mutex<usize>, Condvar)>,
+}
+
+struct JobQueue {
+    state: Mutex<(VecDeque<Job>, bool)>,
+    cv: Condvar,
+}
+impl JobQueue {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new((VecDeque::new(), false)),
+            cv: Condvar::new(),
+        }
+    }
+    fn push(&self, job: Job) {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        guard.0.push_back(job);
+        self.cv.notify_one();
+    }
+    fn pop(&self) -> Option<Job> {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        loop {
+            if let Some(job) = guard.0.pop_front() {
+                return Some(job);
+            }
+            if guard.1 {
+                return None;
+            }
+            guard = self
+                .cv
+                .wait(guard)
+                .unwrap_or_else(|poison| poison.into_inner());
+        }
+    }
+    fn close(&self) {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        guard.1 = true;
+        self.cv.notify_all();
+    }
+}
+
+struct WorkerPool {
+    queue: Arc<JobQueue>,
+    threads: Mutex<Vec<JoinHandle<()>>>,
+}
+impl WorkerPool {
+    fn new() -> Self {
+        Self {
+            queue: Arc::new(JobQueue::new()),
+            threads: Mutex::new(Vec::new()),
+        }
+    }
+    fn ensure_started(&self) -> bool {
+        let mut threads = self
+            .threads
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if !threads.is_empty() {
+            return true;
+        }
+        let count = thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .clamp(4, 8);
+        for index in 0..count {
+            let queue = self.queue.clone();
+            if let Ok(handle) = thread::Builder::new()
+                .name(format!("layerfs-nfs-worker-{index}"))
+                .spawn(move || worker_loop(queue))
+            {
+                threads.push(handle);
+            }
+        }
+        !threads.is_empty()
+    }
+    fn submit(&self, job: Job) -> Result<(), Job> {
+        if !self.ensure_started() {
+            return Err(job);
+        }
+        self.queue.push(job);
+        Ok(())
+    }
+    fn shutdown(&self) {
+        self.queue.close();
+        let threads = std::mem::take(
+            &mut *self
+                .threads
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner()),
+        );
+        for handle in threads {
+            drop(handle.join());
+        }
+    }
+}
+
+struct InflightGuard<'a>(&'a (Mutex<usize>, Condvar));
+impl Drop for InflightGuard<'_> {
+    fn drop(&mut self) {
+        let (lock, cv) = self.0;
+        let mut count = lock.lock().unwrap_or_else(|poison| poison.into_inner());
+        *count = count.saturating_sub(1);
+        if *count == 0 || *count == MAX_INFLIGHT - 1 {
+            cv.notify_all();
+        }
+    }
+}
+
+struct TicketGuard<'a> {
+    tickets: Tickets,
+    shared: &'a Shared,
+}
+impl Drop for TicketGuard<'_> {
+    fn drop(&mut self) {
+        std::mem::take(&mut self.tickets).replied(&self.shared.kernel);
+    }
+}
+
+struct DrainGuard<'a>(&'a (Mutex<usize>, Condvar));
+impl Drop for DrainGuard<'_> {
+    fn drop(&mut self) {
+        drain_inflight(self.0);
+    }
+}
+
+fn run_job(job: Job) {
+    let _inflight = InflightGuard(&job.inflight);
+    let mut guard = TicketGuard {
+        tickets: Tickets::default(),
+        shared: &job.shared,
+    };
+    if !job.shared.stopping.load(Ordering::Acquire) && !job.write_err.load(Ordering::Acquire) {
+        if let Some(reply) = answer_guarded(&job.shared, &job.record, &mut guard.tickets) {
+            let sent = {
+                let mut stream = job
+                    .writer
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner());
+                let sent = rpc::write_record(&mut *stream, &reply);
+                if sent.is_err() {
+                    let _ = stream.shutdown(Shutdown::Both);
+                }
+                sent
+            };
+            if sent.is_err() {
+                job.write_err.store(true, Ordering::Release);
+            }
+        }
+    }
+    drop(guard);
+}
+
+fn worker_loop(queue: Arc<JobQueue>) {
+    while let Some(job) = queue.pop() {
+        run_job(job);
+    }
+}
+
+const MAX_INFLIGHT: usize = 32;
+const MAX_CONNECTIONS: usize = 32;
+const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(100);
+
 struct Shared {
     kernel: Kernel,
     /// The WRITE/COMMIT verifier: fresh for every export.
     verifier: [u8; 8],
     config: ExportConfig,
     counters: Counters,
+    workers: WorkerPool,
     stopping: AtomicBool,
     exited: AtomicBool,
     joined: AtomicBool,
@@ -201,6 +375,7 @@ impl Server {
             verifier: fresh_verifier(),
             config,
             counters: Counters::default(),
+            workers: WorkerPool::new(),
             stopping: AtomicBool::new(false),
             exited: AtomicBool::new(false),
             joined: AtomicBool::new(false),
@@ -303,6 +478,7 @@ impl Server {
         for (_, thread) in connections {
             drop(thread.join());
         }
+        self.shared.workers.shutdown();
         self.shared.joined.store(true, Ordering::Release);
         self.shared.kernel.release()
     }
@@ -318,7 +494,27 @@ fn accept_loop(listener: &TcpListener, shared: &Arc<Shared>) {
             shared.exited.store(true, Ordering::Release);
             return;
         }
-        let Ok(stream) = stream else { continue };
+        let stream = match stream {
+            Ok(stream) => stream,
+            Err(_) => {
+                thread::sleep(ACCEPT_ERROR_BACKOFF);
+                if shared.stopping.load(Ordering::Acquire) {
+                    shared.exited.store(true, Ordering::Release);
+                    return;
+                }
+                continue;
+            }
+        };
+        {
+            let mut connections = shared
+                .connections
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            connections.retain(|(_, thread)| !thread.is_finished());
+            if connections.len() >= MAX_CONNECTIONS {
+                continue;
+            }
+        }
         drop(stream.set_nodelay(true));
         let Ok(control) = stream.try_clone() else {
             continue;
@@ -326,37 +522,120 @@ fn accept_loop(listener: &TcpListener, shared: &Arc<Shared>) {
         let serving = shared.clone();
         let spawned = thread::Builder::new()
             .name("layerfs-nfs-connection".into())
-            .spawn(move || connection(stream, &serving));
+            .spawn(move || connection(stream, serving));
         if let Ok(thread) = spawned {
             let mut connections = shared
                 .connections
                 .lock()
                 .unwrap_or_else(|poison| poison.into_inner());
-            // A closed connection's thread has ended; forget it.
-            connections.retain(|(_, thread)| !thread.is_finished());
             connections.push((control, thread));
         }
     }
 }
-fn connection(mut stream: TcpStream, shared: &Shared) {
+fn is_read_only_nfs(record: &[u8]) -> Option<u32> {
+    match rpc::peek_call_key(record) {
+        Some((
+            program::PROGRAM,
+            program::VERSION,
+            proc @ (0 | 1 | 3 | 4 | 5 | 6 | 16 | 17 | 18 | 19 | 20),
+        )) => Some(proc),
+        _ => None,
+    }
+}
+
+fn drain_inflight(inflight: &(Mutex<usize>, Condvar)) {
+    let mut count = inflight
+        .0
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    while *count > 0 {
+        count = inflight
+            .1
+            .wait(count)
+            .unwrap_or_else(|poison| poison.into_inner());
+    }
+}
+
+fn connection(mut stream: TcpStream, shared: Arc<Shared>) {
+    let writer = stream.try_clone().ok().map(|s| Arc::new(Mutex::new(s)));
+    let inflight = Arc::new((Mutex::new(0usize), Condvar::new()));
+    let _drain = DrainGuard(&inflight);
+    let write_err = Arc::new(AtomicBool::new(false));
+    let mut parallel_window: u8 = 0;
     let mut records = rpc::Records::new();
-    while let Ok(Some(record)) = records.read(&mut stream) {
-        if shared.stopping.load(Ordering::Acquire) {
-            return;
+    loop {
+        if write_err.load(Ordering::Acquire) {
+            break;
         }
-        let mut tickets = Tickets::default();
-        let Some(reply) = answer(shared, &record, &mut tickets) else {
-            tickets.replied(&shared.kernel);
+        let Ok(Some(record)) = records.read(&mut stream) else {
+            break;
+        };
+        if shared.stopping.load(Ordering::Acquire) || write_err.load(Ordering::Acquire) {
+            break;
+        }
+        if let (Some(proc), Some(writer)) = (is_read_only_nfs(&record), writer.as_ref()) {
+            let buffered = records.has_buffered();
+            let active = {
+                *inflight
+                    .0
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner())
+            };
+            let dispatch =
+                matches!(proc, 6 | 16 | 17) || buffered || active > 0 || parallel_window > 0;
+            if buffered || active > 0 {
+                parallel_window = 16;
+            } else {
+                parallel_window = parallel_window.saturating_sub(1);
+            }
+            if dispatch {
+                {
+                    let mut count = inflight
+                        .0
+                        .lock()
+                        .unwrap_or_else(|poison| poison.into_inner());
+                    while *count >= MAX_INFLIGHT {
+                        count = inflight
+                            .1
+                            .wait(count)
+                            .unwrap_or_else(|poison| poison.into_inner());
+                    }
+                    *count += 1;
+                }
+                if let Err(job) = shared.workers.submit(Job {
+                    shared: shared.clone(),
+                    record,
+                    writer: writer.clone(),
+                    write_err: write_err.clone(),
+                    inflight: inflight.clone(),
+                }) {
+                    run_job(job);
+                }
+                continue;
+            }
+        } else {
+            drain_inflight(&inflight);
+            parallel_window = 0;
+            if shared.stopping.load(Ordering::Acquire) || write_err.load(Ordering::Acquire) {
+                break;
+            }
+        }
+        let mut guard = TicketGuard {
+            tickets: Tickets::default(),
+            shared: &shared,
+        };
+        let Some(reply) = answer_guarded(&shared, &record, &mut guard.tickets) else {
             continue;
         };
         // The single reply attempt, then the release of every ticket it
         // owed, whether or not the reply reached the client.
         let sent = rpc::write_record(&mut stream, &reply);
-        tickets.replied(&shared.kernel);
+        drop(guard);
         if sent.is_err() {
-            return;
+            break;
         }
     }
+    drop(_drain);
 }
 /// A verifier no earlier export of this process or machine is likely to
 /// have used: the clock and the process, under a per-process random key.
@@ -368,6 +647,19 @@ fn fresh_verifier() -> [u8; 8] {
     std::collections::hash_map::RandomState::new()
         .hash_one((now, std::process::id()))
         .to_be_bytes()
+}
+/// Runs [`answer`] behind `catch_unwind` so a panicking handler cannot kill a
+/// worker thread, leak `inflight`/publication tickets, or leave the NFS client
+/// waiting for a reply: replies `Accept::SystemErr` for that call's XID.
+fn answer_guarded(shared: &Shared, record: &[u8], tickets: &mut Tickets) -> Option<Vec<u8>> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        answer(shared, record, tickets)
+    })) {
+        Ok(reply) => reply,
+        Err(_) => {
+            rpc::peek_xid(record).map(|xid| rpc::accepted(xid, Accept::SystemErr).into_bytes())
+        }
+    }
 }
 /// The reply to one record, or none when the record is not a call.
 /// Mutations the call decided go to `tickets`.
