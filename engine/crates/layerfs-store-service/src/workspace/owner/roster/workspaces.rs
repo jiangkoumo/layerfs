@@ -51,6 +51,8 @@ pub struct Workspaces {
     template_origin: layerfs_overlay::AllocationWork,
     /// The one thread that drains every Workspace's queued maintenance.
     reclaimer: Arc<Reclaimer>,
+    /// Dynamic overlay cache coordinator and idle/pressure watcher.
+    cache: super::cache_watcher::CacheWatcher,
     state: Mutex<State>,
 }
 
@@ -75,8 +77,16 @@ pub(crate) fn start(path: &Path, profile: ProfileConfig, config: OwnerConfig) ->
         let template_file = db.close_database_file().map_err(OwnerError::Overlay)?;
         let template_origin = template_file.allocation_work();
         let reclaimer = Reclaimer::start().map_err(OwnerError::Io)?;
+        let cache = match super::cache_watcher::CacheWatcher::start(profile.pager_kib) {
+            Ok(cache) => cache,
+            Err(cause) => {
+                reclaimer.stop();
+                return Err(OwnerError::Io(cause));
+            }
+        };
         let pool = Arc::new(Workspaces {
             reclaimer,
+            cache,
             template: path.to_owned(),
             profile,
             config,
@@ -228,6 +238,9 @@ impl Workspaces {
                     incarnation,
                 },
             );
+        self.cache.register(namespace, shared);
+        self.cache.rebalance_now();
+        self.cache.wake();
         Ok(client)
     }
     pub(super) fn cleanup(
@@ -342,7 +355,10 @@ impl Workspaces {
             owner
         };
         let client = owner.client();
+        self.cache.unregister(namespace);
         let result = owner.stop();
+        self.cache.rebalance_now();
+        self.cache.wake();
         let mut observed = client.diagnostics()?;
         observed.closed_namespaces = 0;
         self.state
@@ -401,10 +417,37 @@ impl Workspaces {
                 first.get_or_insert(cause);
             }
         }
+        self.cache.stop();
         self.reclaimer.stop();
         match first {
             Some(cause) => Err(cause),
             None => Ok(()),
         }
+    }
+
+    /// Returns the dynamic cache controller's current target and applied sizes
+    /// for all mounted Workspaces.
+    pub fn cache_status(&self) -> super::cache_watcher::CacheBudgetStatus {
+        self.cache.status()
+    }
+
+    /// Forces a dynamic cache rebalance using `memory` (or live host memory if
+    /// `None`) after advancing the internal idle clock by `advance_ms`.
+    pub fn rebalance_cache_with_memory(
+        &self,
+        memory: Option<layerfs_os::process::MemoryInfo>,
+        advance_ms: u64,
+    ) -> super::cache_watcher::CacheBudgetStatus {
+        self.cache.rebalance_with(memory, advance_ms)
+    }
+
+    /// Queries the live SQLite `PRAGMA cache_size` on mounted `namespace`, if open.
+    pub fn query_overlay_cache_size(&self, namespace: i64) -> Option<i64> {
+        let shared = self.cache.get_shared(namespace)?;
+        let guard = shared.state.lock().ok()?;
+        if guard.stopping {
+            return None;
+        }
+        guard.db.as_deref()?.query_cache_size().ok()
     }
 }
