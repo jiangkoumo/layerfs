@@ -67,7 +67,7 @@ pub struct PauseGetattr {
     pub resume: mpsc::Receiver<()>,
 }
 pub struct PauseRead {
-    pub entered: mpsc::Sender<u64>,
+    pub entered: mpsc::Sender<Option<u64>>,
     pub proceed: mpsc::Receiver<()>,
 }
 pub struct PauseMutation {
@@ -154,7 +154,7 @@ impl RequestServices for Request {
         self.watch.reads.lock().unwrap().push((offset, length));
         let pause = self.watch.pause_read.lock().unwrap().take();
         if let Some(pause) = pause {
-            pause.entered.send(handle.unwrap()).unwrap();
+            pause.entered.send(handle).unwrap();
             pause.proceed.recv_timeout(Duration::from_secs(5)).unwrap();
         }
         self.inner.read_visit(mount, serial, handle, offset, length)

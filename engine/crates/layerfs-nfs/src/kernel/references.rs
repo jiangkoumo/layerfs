@@ -289,7 +289,7 @@ impl Kernel {
             let directories: Vec<u64> = table
                 .directories
                 .iter()
-                .filter(|(_, entry)| entry.0 == serial)
+                .filter(|(_, held)| **held == serial)
                 .map(|(handle, _)| *handle)
                 .collect();
             for handle in &directories {
@@ -356,8 +356,8 @@ fn collectable(table: &mut Table, keep: usize) -> Vec<u64> {
     });
     let busy: HashSet<u64> = table
         .pinned_files()
-        .chain(table.files.keys().copied())
-        .chain(table.directories.values().map(|entry| entry.0))
+        .chain(table.files.keys())
+        .chain(table.directories.values().copied())
         .chain(held_parents)
         .collect();
     let recent = table.tick.saturating_sub(RECENT_KEPT);

@@ -1,4 +1,5 @@
-//! NFS cache retirement must preserve in-flight data visits.
+//! NFS cache retirement must preserve in-flight data visits, while
+//! stateless READ without an open descriptor skips implicit OpenFile.
 #[allow(dead_code)]
 #[path = "support/client.rs"]
 mod client;
@@ -9,11 +10,11 @@ mod rig;
 #[path = "support/spy.rs"]
 mod spy;
 
-use client::Client;
+use client::{Client, STALE};
 use std::{
     fs,
     net::TcpListener,
-    sync::{mpsc, Arc},
+    sync::{atomic::Ordering, mpsc, Arc},
     thread,
     time::{Duration, Instant},
 };
@@ -38,6 +39,7 @@ impl Fixture {
             "layerfs-nfs-read-claim-{}-{case}",
             std::process::id()
         ));
+        drop(fs::remove_dir_all(&path));
         let source = path.join("source");
         fs::create_dir_all(&source).unwrap();
         fs::write(source.join("file"), b"abc").unwrap();
@@ -76,12 +78,18 @@ impl Fixture {
     }
 }
 
-fn pending_read(commit: bool) {
-    let mut fixture = Fixture::new(if commit { "drain" } else { "upgrade" });
+#[test]
+fn commit_drain_retires_a_descriptor_then_waits_for_its_read_visit() {
+    let mut fixture = Fixture::new("drain");
+    assert_eq!(
+        fixture.writer.write(&fixture.handle, 0, b"Abc").unwrap().0,
+        3
+    );
+    assert_eq!(fixture.server.held().files, 1);
+
     let Fixture {
         watch,
         server,
-        writer,
         handle,
         ..
     } = &mut fixture;
@@ -93,39 +101,31 @@ fn pending_read(commit: bool) {
         let handle = handle.to_vec();
         move || Client::connect(address, UID, GID).read(&handle, 0, 3)
     });
-    let descriptor = selected.recv_timeout(DEADLINE).unwrap();
-    let answer = if commit {
-        thread::scope(|scope| {
-            let drain = scope.spawn(|| server.close_files());
-            let until = Instant::now() + DEADLINE;
-            while server.held().files != 0 && Instant::now() < until {
-                thread::sleep(Duration::from_millis(1));
-            }
-            assert_eq!(
-                server.held().files,
-                0,
-                "retire stopped offering the descriptor"
-            );
-            assert!(
-                !watch.file_closes.lock().unwrap().contains(&descriptor),
-                "Commit closed the descriptor while READ was paused"
-            );
-            resume.send(()).unwrap();
-            let answer = reader.join().unwrap().unwrap();
-            assert_eq!(drain.join().unwrap().unwrap(), 1);
-            answer
-        })
-    } else {
-        assert_eq!(writer.write(handle, 0, b"A").unwrap().0, 1);
+    let descriptor = selected
+        .recv_timeout(DEADLINE)
+        .unwrap()
+        .expect("READ of a written file borrows its open descriptor");
+    let answer = thread::scope(|scope| {
+        let drain = scope.spawn(|| server.close_files());
+        let until = Instant::now() + DEADLINE;
+        while server.held().files != 0 && Instant::now() < until {
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(
+            server.held().files,
+            0,
+            "retire stopped offering the descriptor"
+        );
         assert!(
             !watch.file_closes.lock().unwrap().contains(&descriptor),
-            "WRITE upgrade closed the descriptor while READ was paused"
+            "Commit closed the descriptor while READ was paused"
         );
         resume.send(()).unwrap();
-        reader.join().unwrap().unwrap()
-    };
-    let expected = if commit { b"abc" } else { b"Abc" };
-    assert_eq!(answer, (expected.to_vec(), true));
+        let answer = reader.join().unwrap().unwrap();
+        assert_eq!(drain.join().unwrap().unwrap(), 1);
+        answer
+    });
+    assert_eq!(answer, (b"Abc".to_vec(), true));
     assert_eq!(
         watch
             .file_closes
@@ -139,16 +139,6 @@ fn pending_read(commit: bool) {
     );
 
     fixture.finish();
-}
-
-#[test]
-fn writable_upgrade_does_not_close_a_descriptor_a_read_is_using() {
-    pending_read(false);
-}
-
-#[test]
-fn commit_drain_retires_a_descriptor_then_waits_for_its_read_visit() {
-    pending_read(true);
 }
 
 #[test]
@@ -187,17 +177,253 @@ fn commit_drain_skips_a_file_becoming_silly_named() {
 fn commit_drain_reports_an_uncertain_close_without_attempting_it_again() {
     let mut fixture = Fixture::new("uncertain");
     assert_eq!(
-        fixture.writer.read(&fixture.handle, 0, 3).unwrap(),
-        (b"abc".to_vec(), true)
+        fixture.writer.write(&fixture.handle, 0, b"abc").unwrap().0,
+        3
     );
     fixture
         .watch
         .obscure_file_close
-        .store(true, std::sync::atomic::Ordering::Relaxed);
+        .store(true, Ordering::Relaxed);
     let first = fixture.server.close_files().unwrap_err();
     let second = fixture.server.close_files().unwrap_err();
     assert_eq!(first.to_string(), second.to_string());
     assert!(first.to_string().contains("injected uncertain close"));
     assert_eq!(fixture.watch.file_closes.lock().unwrap().len(), 1);
     fixture.finish();
+}
+
+#[test]
+fn stateless_read_avoids_implicit_open_and_eviction_jobs() {
+    const COUNT: usize = layerfs_nfs::kernel::FILES_HELD + 76;
+    let path =
+        std::env::temp_dir().join(format!("layerfs-nfs-stateless-read-{}", std::process::id()));
+    drop(fs::remove_dir_all(&path));
+    let source = path.join("source");
+    fs::create_dir_all(&source).unwrap();
+    for i in 0..COUNT {
+        fs::write(source.join(format!("f{i:04}")), format!("payload-{i:04}")).unwrap();
+    }
+    let rig = rig::Rig::new(&source, &path.join("work"), Duration::from_secs(30));
+    let watch = Arc::new(spy::Watch::default());
+    let services = Arc::new(spy::Spy {
+        inner: Arc::new(layerfs_daemon::Mounted(rig.bound.clone())),
+        watch: watch.clone(),
+    });
+    let server = rig.export_services(
+        TcpListener::bind("127.0.0.1:0").unwrap(),
+        services,
+        UID,
+        GID,
+        true,
+    );
+    let mut client = Client::connect(server.local_addr(), UID, GID);
+    let root = client.mnt("/");
+    let handles: Vec<(usize, Vec<u8>)> = (0..COUNT)
+        .map(|i| {
+            let (handle, _) = client.lookup(&root, format!("f{i:04}").as_bytes()).unwrap();
+            (i, handle)
+        })
+        .collect();
+
+    let visits_before = watch.visits.load(Ordering::Acquire);
+    let reads_before = watch.reads.lock().unwrap().len();
+    let closes_before = watch.file_closes.lock().unwrap().len();
+    for (i, handle) in &handles {
+        let (bytes, eof) = client.read(handle, 0, 64).unwrap();
+        assert!(eof);
+        assert_eq!(bytes, format!("payload-{i:04}").into_bytes());
+    }
+    assert_eq!(
+        watch.visits.load(Ordering::Acquire) - visits_before,
+        0,
+        "stateless READ must issue 0 Open observe_visit owner jobs"
+    );
+    assert_eq!(
+        watch.file_closes.lock().unwrap().len() - closes_before,
+        0,
+        "stateless READ past FILES_HELD must trigger 0 LRU close_file jobs"
+    );
+    assert_eq!(
+        watch.reads.lock().unwrap().len() - reads_before,
+        COUNT,
+        "exactly 1 read_visit owner job per file"
+    );
+    assert_eq!(server.held().files, 0);
+    assert_eq!(server.close_files().unwrap(), 0);
+
+    drop(client);
+    let released = server.stop();
+    assert_eq!(released.files, 0);
+    let (_, held) = rig.stop(released);
+    assert_eq!(held, 0);
+    fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
+fn concurrent_read_and_remove_preserve_lookup_and_stale_semantics() {
+    let mut fixture = Fixture::new("remove-race");
+    let address = fixture.server.local_addr();
+    let (entered, paused) = mpsc::channel();
+    let (resume, proceed) = mpsc::channel();
+    *fixture.watch.pause_read.lock().unwrap() = Some(spy::PauseRead { entered, proceed });
+
+    let reader = thread::spawn({
+        let handle = fixture.handle.clone();
+        move || Client::connect(address, UID, GID).read(&handle, 0, 3)
+    });
+    let used_handle = paused.recv_timeout(DEADLINE).unwrap();
+    assert_eq!(
+        used_handle, None,
+        "unopened file READ uses Held::Lookup rather than an implicit OpenFile"
+    );
+
+    // Unlink while the read request is paused before entering the owner:
+    // REMOVE retires the lookup reference in the overlay, so the read visit
+    // sees Stale rather than Io or fabricating an orphan.
+    fixture.writer.remove(&fixture.root, b"file").unwrap();
+    resume.send(()).unwrap();
+    assert_eq!(
+        reader.join().unwrap(),
+        Err(STALE),
+        "READ whose visit runs after REMOVE must return NFS3ERR_STALE"
+    );
+    assert_eq!(
+        fixture.writer.read(&fixture.handle, 0, 3),
+        Err(STALE),
+        "subsequent READ after REMOVE must return NFS3ERR_STALE"
+    );
+    let resources = fixture
+        .rig
+        .bound
+        .operation()
+        .unwrap()
+        .overlay()
+        .resources()
+        .unwrap();
+    assert_eq!(resources.open.orphan_files, 0);
+
+    // Concurrent multi-file READ + REMOVE: every read returns either the bytes
+    // or NFS3ERR_STALE, never EIO or another error, and leaves 0 descriptors/orphans.
+    let mut targets = Vec::new();
+    for i in 0..32 {
+        let name = format!("race-{i}");
+        let made = fixture
+            .writer
+            .touch(&fixture.root, name.as_bytes(), 0o644)
+            .unwrap();
+        fixture
+            .writer
+            .write(&made.handle, 0, b"race-bytes")
+            .unwrap();
+        targets.push((name, made.handle));
+    }
+    assert_eq!(fixture.server.close_files().unwrap(), 32);
+    assert_eq!(fixture.server.held().files, 0);
+
+    thread::scope(|scope| {
+        let remover = scope.spawn(|| {
+            let mut client = Client::connect(address, UID, GID);
+            for (name, _) in &targets {
+                client.remove(&fixture.root, name.as_bytes()).unwrap();
+            }
+        });
+        for (_, handle) in &targets {
+            let res = fixture.writer.read(handle, 0, 64);
+            assert!(
+                res == Ok((b"race-bytes".to_vec(), true)) || res == Err(STALE),
+                "unexpected READ outcome during concurrent REMOVE: {res:?}"
+            );
+        }
+        remover.join().unwrap();
+    });
+    assert_eq!(fixture.server.held().files, 0);
+    let resources = fixture
+        .rig
+        .bound
+        .operation()
+        .unwrap()
+        .overlay()
+        .resources()
+        .unwrap();
+    assert_eq!(resources.open.orphan_files, 0);
+
+    fixture.finish();
+}
+
+#[test]
+fn descriptor_eviction_follows_lru_and_skips_pinned_silly_files() {
+    let path = std::env::temp_dir().join(format!("layerfs-nfs-lru-evict-{}", std::process::id()));
+    drop(fs::remove_dir_all(&path));
+    let source = path.join("source");
+    fs::create_dir_all(&source).unwrap();
+    fs::write(source.join("pinned"), b"pinned-data").unwrap();
+    let mut rig = rig::Rig::new(&source, &path.join("work"), Duration::from_secs(30));
+    rig.lookups_held = 32; // cache_file limit = 16
+    let watch = Arc::new(spy::Watch::default());
+    let services = Arc::new(spy::Spy {
+        inner: Arc::new(layerfs_daemon::Mounted(rig.bound.clone())),
+        watch: watch.clone(),
+    });
+    let server = rig.export_services(
+        TcpListener::bind("127.0.0.1:0").unwrap(),
+        services,
+        UID,
+        GID,
+        false,
+    );
+    let mut client = Client::connect(server.local_addr(), UID, GID);
+    let root = client.mnt("/");
+
+    // Pin one file at the oldest position via silly-rename.
+    let (pinned, _) = client.lookup(&root, b"pinned").unwrap();
+    client
+        .rename(&root, b"pinned", &root, b".nfs000000000000000000000002")
+        .unwrap();
+    assert_eq!(server.held().files, 1);
+
+    // Fill the remaining 15 slots with created files (limit = 16).
+    let mut created = Vec::new();
+    for i in 0..15 {
+        let made = client
+            .touch(&root, format!("w{i:02}").as_bytes(), 0o644)
+            .unwrap();
+        client.write(&made.handle, 0, b"x").unwrap();
+        created.push(made.handle);
+    }
+    assert_eq!(server.held().files, 16);
+    assert_eq!(watch.file_closes.lock().unwrap().len(), 0);
+
+    // Touch the oldest unpinned file (w00) via READ so w01 becomes LRU.
+    assert_eq!(
+        client.read(&created[0], 0, 1).unwrap(),
+        (b"x".to_vec(), true)
+    );
+
+    // Creating w15 must evict w01 (not pinned, and not the recently read w00).
+    let w15 = client.touch(&root, b"w15", 0o644).unwrap();
+    client.write(&w15.handle, 0, b"x").unwrap();
+    assert_eq!(server.held().files, 16);
+    assert_eq!(watch.file_closes.lock().unwrap().len(), 1);
+
+    // Verify w01 was the victim: re-writing w01 opens a new descriptor and evicts w02.
+    client.write(&created[1], 0, b"y").unwrap();
+    assert_eq!(watch.file_closes.lock().unwrap().len(), 2);
+
+    // Pinned silly-renamed file was never evicted and remains readable, and
+    // close_files drains only the 15 unpinned descriptors.
+    assert_eq!(
+        client.read(&pinned, 0, 64).unwrap(),
+        (b"pinned-data".to_vec(), true)
+    );
+    assert_eq!(server.close_files().unwrap(), 15);
+    assert_eq!(server.held().files, 1);
+    assert_eq!(
+        client.read(&pinned, 0, 64).unwrap(),
+        (b"pinned-data".to_vec(), true)
+    );
+
+    drop(client);
+    let (_, held) = rig.stop(server.stop());
+    assert_eq!(held, 0);
+    fs::remove_dir_all(path).unwrap();
 }
