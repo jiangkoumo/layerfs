@@ -223,8 +223,7 @@ update <host machine> --workspaces K`) sets the daemons' K. It mounts at
 existing empty directory the caller owns: checked (and resolved to its real
 path) before any effect and sent as `Request::AttachWith`'s `target`; the
 daemon neither makes nor removes it, and the Workspace's record keeps the
-path. A host daemon is started with `DaemonSetup::idle_exit` (60 s, the
-guard `sandbox/host/serve.lock`, which placement and the mount hold): with
+path. A host daemon is started with `DaemonSetup::idle_exit` (60 s, the guard `sandbox/host/serve.lock` held only during placement startup/reclaim and the short metadata turns of a mount): with
 no bound Workspace for that long it ends itself, writing
 `LAYERFS_DAEMON_IDLE_EXIT` to its log. Like any daemon, a gone host daemon
 (it ended itself idle, crashed or was killed) holds neither its Store nor its machine, whatever Workspace
@@ -292,11 +291,12 @@ no record, Sandbox or Workspace records this build cannot read) are
 skipped: never refused for, never deleted.
 
 The caller reads no Store: it sends the project and Branch names and the
-daemon finds the Branch as it binds. The mount binds the whole root without
-a scan or copy; its only new file is the Workspace's overlay database,
-copied from the template. It is recorded as `workspace/<id>.json` in the
-Sandbox's folder
-([`machine/serve.rs`](../../../../control/crates/layerfs-workspace/src/machine/serve.rs)).
+daemon finds the Branch as it binds. During daemon bind and kernel mount no
+`serve.lock` turn is held; a short placeholder `workspace/<id>.mounting`
+reserves the name and slot (reaped if its owner process dies) until the finalized
+`workspace/<id>.json` replaces it under the short end-of-mount turn
+([`machine/mount.rs`](../../../../control/crates/layerfs-workspace/src/machine/mount.rs),
+[`machine/serve.rs`](../../../../control/crates/layerfs-workspace/src/machine/serve.rs)).
 After an uncertain mount, `workspace list` or `sandbox get` shows what is
 mounted.
 

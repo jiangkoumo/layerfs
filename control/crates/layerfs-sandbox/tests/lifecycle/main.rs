@@ -9,5 +9,6 @@ mod installed_repair;
 mod machine_close;
 mod place_evidence;
 mod settle_beside;
+mod sha256_streaming;
 mod uncertain_failure;
 mod unreachable_store;
