@@ -1,5 +1,8 @@
 //! One operation's original failures over batched public Store demands.
-use super::{super::workspace::bind::reader::ReadSession, ReadAdmissionError, Store};
+use super::{
+    super::workspace::bind::reader::{ReadSession, TryAttempt},
+    ReadAdmissionError, Store,
+};
 use layerfs_content::{AuthenticatedObjects, ContentError, ContentResult, ObjectId};
 use layerfs_history::{HistoryError, ReserveRequest, WorkspaceId};
 use layerfs_storage::{read::CapturedLocators, StorageError};
@@ -94,6 +97,7 @@ pub type LengthRead = Result<u64, Arc<PortError>>;
 pub struct StorePorts {
     store: Arc<Store>,
     scope: ObjectId,
+    workspace: Option<WorkspaceId>,
     reader: Result<Arc<ReadSession>, Arc<PortError>>,
     captured_reads: Option<Arc<CapturedLocators>>,
     failure: Mutex<Option<Arc<PortError>>>,
@@ -123,6 +127,7 @@ impl Store {
         Arc::new(StorePorts {
             store: self.clone(),
             scope,
+            workspace,
             // the control reader may open here, at its first use (#64)
             reader: match workspace {
                 None => self.readers.control(),
@@ -150,6 +155,7 @@ impl StorePorts {
         Arc::new(Self {
             store: self.store.clone(),
             scope: self.scope,
+            workspace: self.workspace,
             reader: self.reader.clone(),
             captured_reads: self.captured_reads.clone(),
             failure: Mutex::new(None),
@@ -222,12 +228,23 @@ impl StorePorts {
             .map_err(|e| Arc::new(PortError::ReadAdmission(e)))?;
         self.reader.as_ref().map_err(Arc::clone)
     }
-    /// Bounded grouped metadata demand, with original cardinality/order.
-    pub fn file_lengths(&self, ids: &[ObjectId]) -> Result<Vec<u64>, Arc<PortError>> {
+    fn run_read<T>(
+        &self,
+        mut call: impl FnMut(&ReadSession, bool) -> TryAttempt<T>,
+    ) -> Result<T, Arc<PortError>> {
         self.attempt(|| {
             let reader = self.reader()?;
-            reader.file_lengths(ids)
+            match (self.workspace, self.captured_reads.as_ref()) {
+                (Some(workspace), None) => {
+                    self.store.readers.run_workspace(workspace, reader, call)
+                }
+                _ => call(reader, true).into_result(),
+            }
         })
+    }
+    /// Bounded grouped metadata demand, with original cardinality/order.
+    pub fn file_lengths(&self, ids: &[ObjectId]) -> Result<Vec<u64>, Arc<PortError>> {
+        self.run_read(|reader, block| reader.run_file_lengths(ids, block))
     }
 }
 impl StorePorts {
@@ -249,7 +266,7 @@ impl StorePorts {
         &self,
         ids: &[ObjectId],
     ) -> Result<Option<Vec<usize>>, Arc<PortError>> {
-        self.attempt(|| self.reader()?.canonical_lengths(ids))
+        self.run_read(|reader, block| reader.run_canonical_lengths(ids, block))
     }
     /// Each object's own result, in request order (#818 H5), in one demand
     /// (`Storage::read_each_with`, the batched read's calls): an object's own
@@ -317,9 +334,8 @@ fn each<T>(
 }
 impl StorePorts {
     fn objects(&self, ids: &[ObjectId], budget: usize) -> ContentResult<Vec<Vec<u8>>> {
-        self.attempt(|| {
-            let reader = self.reader()?;
-            reader.objects(ids, self.captured_reads.as_ref(), budget)
+        self.run_read(|reader, block| {
+            reader.run_objects(ids, self.captured_reads.as_ref(), budget, block)
         })
         .map_err(|error| error.object_demand())
     }
@@ -346,12 +362,15 @@ impl AuthenticatedObjects for StorePorts {
 impl SiblingReads for StorePorts {
     fn read_siblings(&self, ids: &[ObjectId]) -> ContentResult<Vec<ContentResult<Vec<u8>>>> {
         let results = self
-            .attempt(|| {
-                let results = each(ids.len(), self.reader()?.objects_each(ids)?)?;
-                if let Some(Err(cause)) = results.first() {
-                    return Err(cause.clone());
-                }
-                Ok(results)
+            .run_read(|reader, block| match reader.run_objects_each(ids, block) {
+                TryAttempt::Busy => TryAttempt::Busy,
+                TryAttempt::Done(result) => TryAttempt::Done((|| {
+                    let results = each(ids.len(), result?)?;
+                    if let Some(Err(cause)) = results.first() {
+                        return Err(cause.clone());
+                    }
+                    Ok(results)
+                })()),
             })
             .map_err(|error| error.object_demand())?;
         Ok(results
