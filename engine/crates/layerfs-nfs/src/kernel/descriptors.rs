@@ -195,6 +195,7 @@ impl Kernel {
                     break;
                 };
                 if let Some(entry) = table.directories.remove(&oldest) {
+                    table.clean_scans.remove(&oldest);
                     evicted.push((entry.0, oldest));
                 }
             }
@@ -511,6 +512,7 @@ impl Kernel {
         let closing: Vec<(u64, u64)> = {
             let mut table = self.table();
             table.cookies_refused.clear();
+            table.clean_scans.clear();
             // Names keep their cookies: the client's cached blocks of
             // unchanged directories still carry them, and each resumes after
             // its name on a fresh descriptor.

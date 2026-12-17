@@ -11,7 +11,6 @@ mod spy;
 
 use client::Client;
 use layerfs_content::{filesystem::PathName, ContentError, ObjectId};
-use layerfs_overlay::READ_WINDOW;
 use layerfs_store_service::store::PortError;
 use layerfs_vfs::SiblingReads;
 use std::{
@@ -25,13 +24,14 @@ use std::{
 const UID: u32 = 501;
 const GID: u32 = 20;
 const FILE_SYNC: u32 = 2;
+const INITIAL: usize = 128 * 1024;
 
 #[test]
 fn an_acknowledged_append_is_read_even_after_an_older_getattr_arrives() {
     let path = std::env::temp_dir().join(format!("layerfs-nfs-read-eof-{}", std::process::id()));
     let source = path.join("source");
     fs::create_dir_all(&source).unwrap();
-    let original = vec![b'a'; READ_WINDOW];
+    let original = vec![b'a'; INITIAL];
     fs::write(source.join("file"), &original).unwrap();
     let rig = rig::Rig::new(&source, &path.join("work"), Duration::from_secs(30));
     let watch = Arc::new(spy::Watch::default());
@@ -51,7 +51,7 @@ fn an_acknowledged_append_is_read_even_after_an_older_getattr_arrives() {
     writer.wire = Some(watch.wire.clone());
     let root = writer.mnt("/");
     let (handle, stat) = writer.lookup(&root, b"file").unwrap();
-    let old_end = READ_WINDOW as u64;
+    let old_end = INITIAL as u64;
     assert_eq!(stat.size, old_end);
     // Both a current overlay row and a writable descriptor already exist.
     assert_eq!(writer.write(&handle, 0, &original[..1]).unwrap().0, 1);
@@ -83,12 +83,12 @@ fn an_acknowledged_append_is_read_even_after_an_older_getattr_arrives() {
         (tail[..1].to_vec(), false),
         "the old size must not hide the acknowledged bytes"
     );
-    let (bytes, eof) = writer.read(&handle, 0, READ_WINDOW as u32).unwrap();
+    let (bytes, eof) = writer.read(&handle, 0, INITIAL as u32).unwrap();
     assert_eq!(bytes, original);
-    assert!(!eof, "a full window at the old size is not EOF");
-    let (bytes, eof) = writer.read(&handle, 0, 2 * READ_WINDOW as u32).unwrap();
-    assert_eq!(bytes[..READ_WINDOW], original);
-    assert_eq!(bytes[READ_WINDOW..], *tail);
+    assert!(!eof, "a full initial slice at the old size is not EOF");
+    let (bytes, eof) = writer.read(&handle, 0, 2 * INITIAL as u32).unwrap();
+    assert_eq!(bytes[..INITIAL], original);
+    assert_eq!(bytes[INITIAL..], *tail);
     assert!(eof);
     for (offset, count, eof) in [(old_end, 0, false), (new_end, 0, true), (u64::MAX, 1, true)] {
         assert_eq!(
