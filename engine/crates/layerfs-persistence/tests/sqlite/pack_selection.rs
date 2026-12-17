@@ -137,3 +137,64 @@ fn sqlite_selected_ranges_scan_once_close_and_match_the_full_body() {
         object.canonical()
     );
 }
+
+#[test]
+fn single_pass_pack_queries_skip_cast_and_read_mmap_configures_reader_only() {
+    let t = support::Temp::new("pack-explain-mmap");
+    let db_path = t.join("db");
+    let h = SqliteHandles::create(
+        PersistenceConfig::sqlite(&db_path),
+        StoragePolicy::frozen_default(),
+        &HistoryCatalogConfig {
+            binding_key: b"pack-explain-mmap".to_vec(),
+            cursor_key: [22; 32],
+            incarnation: 1,
+        },
+    )
+    .unwrap();
+    // Writable session keeps its open validation settings.
+    h.enable_read_mmap(2_147_418_112).unwrap();
+
+    // Read-only session enables mmap and 16 MiB cache after open validation.
+    let reader = SqliteHandles::open_read_only(
+        PersistenceConfig::sqlite(&db_path),
+        b"pack-explain-mmap",
+        [22; 32],
+    )
+    .unwrap();
+    let before = reader.diagnostics().unwrap();
+    reader.enable_read_mmap(2_147_418_112).unwrap();
+    let after = reader.diagnostics().unwrap();
+    assert_eq!(after.statements - before.statements, 2);
+
+    // Check bundled SQLite EXPLAIN bytecode for both pack queries in objects/read.rs.
+    let db = rusqlite::Connection::open(&db_path).unwrap();
+    for (sql, params) in [
+        (
+            "EXPLAIN SELECT pack_id,domain,CASE WHEN (CASE WHEN typeof(digest)='blob' THEN length(digest) ELSE NULL END)=32 THEN digest END,length FROM pack WHERE pack_id IN(1) ORDER BY pack_id",
+            &[][..],
+        ),
+        (
+            "EXPLAIN SELECT CASE WHEN (CASE WHEN typeof(body)='blob' THEN length(body) ELSE NULL END)=?2 THEN body END FROM pack WHERE pack_id=?1",
+            &[1_i64, 1_i64][..],
+        ),
+    ] {
+        let mut stmt = db.prepare(sql).unwrap();
+        let rows: Vec<(String, i64)> = stmt
+            .query_map(rusqlite::params_from_iter(params.iter()), |row| {
+                Ok((row.get::<_, String>(1)?, row.get::<_, i64>(6)?))
+            })
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert!(!rows.is_empty(), "empty EXPLAIN output for {sql}");
+        assert!(
+            !rows.iter().any(|(op, _)| op == "Cast"),
+            "unexpected Cast opcode in {sql}: {rows:?}"
+        );
+        assert!(
+            rows.iter().any(|(op, p5)| op == "Column" && (*p5 & 64) != 0),
+            "missing OPFLAG_LENGTHARG on Column in {sql}: {rows:?}"
+        );
+    }
+}

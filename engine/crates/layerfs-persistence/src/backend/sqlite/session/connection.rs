@@ -572,6 +572,36 @@ impl Session {
     pub(crate) fn schema_version(&self) -> i64 {
         self.layout.version() + self.acquisition.version_offset()
     }
+    pub(crate) fn enable_read_mmap(&self, bytes: i64) -> Result<(), BackendError> {
+        if self.writable || bytes < 0 {
+            return Ok(());
+        }
+        let _turn = self
+            .admission
+            .enter(layerfs_telemetry::timer::waits::Wait::Reader)?;
+        let mut state = self.state();
+        super::thread_work::attributed(&mut state, |state| {
+            if state.quarantined {
+                return Err(BackendError::Unknown);
+            }
+            self.check_identity()?;
+            let result = (|| {
+                let conn: &Connection = &state.connection;
+                query::run(
+                    conn,
+                    &format!("PRAGMA mmap_size={bytes}"),
+                    vec![],
+                    &state.work,
+                )?;
+                query::run(conn, "PRAGMA cache_size=-16384", vec![], &state.work)?;
+                Ok(())
+            })();
+            if result.as_ref().err() == Some(&BackendError::Unknown) {
+                state.quarantined = true;
+            }
+            result
+        })
+    }
     pub(crate) fn diagnostics(&self) -> Result<SqlWork, BackendError> {
         // Counters are read under the state lock alone: a held publication
         // lane owns the admission between its transactions, and a reader of

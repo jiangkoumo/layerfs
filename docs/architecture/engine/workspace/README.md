@@ -72,14 +72,15 @@ Store I/O ([`ports/overlay.rs`](../../../../engine/crates/layerfs-vfs/src/ports/
  CanonicalClient: read_canonical_batch(ids <= 4,096)
         +--> CanonicalCache hit? -> bytes
         +--> miss: one upstream demand; len <= 16 MiB;
-             ObjectId::for_bytes(bytes) == id; total <= 32 MiB
+             ObjectId::for_bytes(bytes) == id (or authenticates_upstream);
+             total <= 32 MiB
 ```
 
 | Behaviour | Detail | Source |
 | --- | --- | --- |
 | Demand reads | Every answer reads only the objects it needs: inode table pages, directory pages, metadata root, file mapping (`plan_read` at most 128 KiB) | [`read.rs`](../../../../engine/crates/layerfs-vfs/src/base/read.rs) |
 | Older roots | `at(root)` lets a read window that names an older root (an unlinked file, a captured reader) read it after an install moved on | same |
-| Authentication | Every fetched object is hashed back to its `ObjectId`; provider errors stay with the source and are never cached | [`fetch.rs`](../../../../engine/crates/layerfs-vfs/src/base/fetch.rs) |
+| Authentication | Every fetched object is checked against `CANONICAL_BYTES` and hashed back to its `ObjectId` unless the provider reports [`AuthenticatedObjects::authenticates_upstream`](../../../../core/crates/layerfs-content/src/object/access.rs) (which [`StorePorts`](../../../../engine/crates/layerfs-store-service/src/store/ports.rs) does after `layerfs-storage` authentication); provider errors stay with the source and are never cached | [`fetch.rs`](../../../../engine/crates/layerfs-vfs/src/base/fetch.rs) |
 | Cache | Two-segment bounded allowance: normal LRU over objects (charge `len + 256`), file lengths (`8 + 256`) and portable metadata (`16 + 256`), plus a FIFO probation segment capped at `1/4` of the allowance (16 MiB on the 64 MiB daemon; 4 MiB on the 16 MiB Store-service) exclusively for speculative small-file sibling prefetches (1st demand hit marks used in place; 2nd demand hit promotes to normal LRU; at `1/4` only oldest probation entries are evicted so speculative payloads cannot displace > `1/4` of tree/metadata entries; chunked read-ahead bypasses probation into normal LRU). An object larger than the space left after the sibling reservation bypasses retention; eviction never changes authoritative state | [`cache.rs`](../../../../engine/crates/layerfs-vfs/src/base/cache.rs) |
 | Inode values | A value a walk of an immutable inode table checked is kept by table root and serial and answered again without walking the pages, by every client of the cache, the memory-only one included (a LOOKUP, OPEN and READ of one file each ask it). A fixed table of at most 4,096 slots and at most 1/64 of the allowance, apart from it like the decoded pages; a later value for the same slot replaces it; an absent serial is not kept. A lookup of an unremembered file also keeps the values of the siblings it asked for (layerfs-project#287) | [`inode_memo.rs`](../../../../engine/crates/layerfs-vfs/src/base/inode_memo.rs), [`read.rs`](../../../../engine/crates/layerfs-vfs/src/base/read.rs) |
 | One cache per Store binding | A daemon's `Store` creates one `CanonicalCache` (daemon default 64 MiB) and every Workspace client shares it | [`store/open.rs`](../../../../engine/crates/layerfs-store-service/src/store/open.rs), [`outcome.rs`](../../../../engine/crates/layerfs-daemon/src/install/outcome.rs) |

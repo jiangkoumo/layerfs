@@ -533,9 +533,10 @@ impl CanonicalClient {
                 returned: fetched.len(),
             });
         }
+        let trusted = self.source.authenticates_upstream();
         let mut bytes = 0_usize;
         for (id, value) in wanted.iter().zip(&fetched) {
-            authenticate(*id, value)?;
+            authenticate_fetched(*id, value, trusted)?;
             bytes = bytes
                 .checked_add(value.len())
                 .ok_or(ContentError::LengthOverflow)?;
@@ -788,8 +789,9 @@ impl CanonicalClient {
                     returned: fetched.len(),
                 });
             }
+            let trusted = self.source.authenticates_upstream();
             for ((index, id), value) in misses.iter().zip(fetched) {
-                authenticate(*id, &value)?;
+                authenticate_fetched(*id, &value, trusted)?;
                 values[*index] = Some(value);
             }
         }
@@ -831,13 +833,17 @@ impl CanonicalClient {
 }
 
 fn authenticate(id: ObjectId, bytes: &[u8]) -> ContentResult<()> {
+    authenticate_fetched(id, bytes, false)
+}
+
+fn authenticate_fetched(id: ObjectId, bytes: &[u8], trusted_upstream: bool) -> ContentResult<()> {
     if bytes.len() > CANONICAL_BYTES {
         return Err(ContentError::ObjectLimitExceeded {
             limit: CANONICAL_BYTES,
             actual: bytes.len(),
         });
     }
-    if ObjectId::for_bytes(bytes) != id {
+    if !trusted_upstream && ObjectId::for_bytes(bytes) != id {
         return Err(ContentError::IdentityMismatch);
     }
     Ok(())

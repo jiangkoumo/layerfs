@@ -790,3 +790,45 @@ fn a_budgeted_demand_asks_the_misses_within_what_the_held_ones_left() {
     assert!(upstream.demanded().is_empty());
     assert!(upstream.budgets.lock().unwrap().is_empty());
 }
+
+#[test]
+fn trusted_upstream_skips_rehash_but_still_enforces_canonical_size_limit() {
+    struct TrustedUpstream {
+        inner: Upstream,
+    }
+    impl AuthenticatedObjects for TrustedUpstream {
+        fn authenticates_upstream(&self) -> bool {
+            true
+        }
+        fn read_canonical_batch(&self, ids: &[ObjectId]) -> ContentResult<Vec<Vec<u8>>> {
+            self.inner.read_canonical_batch(ids)
+        }
+    }
+    let upstream = Arc::new(TrustedUpstream {
+        inner: Upstream::default(),
+    });
+    let id = upstream.inner.object(7, 128);
+    *upstream.inner.wrong.lock().unwrap() = Some(id);
+    let client = CanonicalClient::new(upstream.clone(), 1 << 20);
+    // Upstream opted in as already authenticated, so CanonicalClient skips re-hashing.
+    let bytes = client.read_canonical(id).unwrap();
+    assert_eq!(bytes.len(), 128);
+    assert_ne!(ObjectId::for_bytes(&bytes), id);
+
+    // Oversized canonical payloads are still rejected even when upstream authenticates.
+    let too_big_id = ObjectId::for_bytes(b"oversized-marker");
+    upstream
+        .inner
+        .objects
+        .lock()
+        .unwrap()
+        .insert(too_big_id, vec![0u8; (16 << 20) + 1]);
+    *upstream.inner.wrong.lock().unwrap() = None;
+    assert_eq!(
+        client.read_canonical(too_big_id).unwrap_err(),
+        ContentError::ObjectLimitExceeded {
+            limit: 16 << 20,
+            actual: (16 << 20) + 1,
+        }
+    );
+}
