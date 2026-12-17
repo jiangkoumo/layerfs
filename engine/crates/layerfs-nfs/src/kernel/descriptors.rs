@@ -283,8 +283,12 @@ impl Kernel {
         serial: u64,
         handle: u64,
         published: Vec<(Vec<u8>, u64)>,
+        paged: bool,
     ) -> Vec<u64> {
         let mut table = self.table();
+        if paged {
+            table.note_paged_directory(serial, self.cookies_held.max(64));
+        }
         let mut cookies = Vec::with_capacity(published.len());
         for (name, offset) in published {
             let mut cookie = self.hashed(&table, serial, &name);
@@ -322,15 +326,11 @@ impl Kernel {
         cookies
     }
     /// Keeps the cookie of `name`, which this export just removed from
-    /// directory `serial`, resumable: a client may still hold it, and
-    /// `NFS3ERR_BAD_COOKIE` ends a macOS reader's listing without an error
-    /// (see [`Kernel::continuing`]). The name's entry is marked, so the next
-    /// pruning keeps it; an entry already pruned is recorded again at the
-    /// name's hash, with no publisher, unless another name holds that value.
-    /// A continuation at the cookie then resumes after the name on a fresh
-    /// descriptor, which the engine's byte-order cursor allows for a name
-    /// that is gone. The `cookies_held`-th mark since the last pruning prunes
-    /// at once, so a pruning keeps at most that many removed names.
+    /// directory `serial`, resumable when a client may hold one: an entry still
+    /// in `table.cookies`, or an absent entry of a directory with an open
+    /// enumeration descriptor or recorded multi-page cookies. Unlisted or
+    /// already-pruned single-page directories without an open descriptor skip
+    /// inserting dead entries and triggering prunings.
     pub(crate) fn name_removed(&self, serial: u64, name: &[u8]) {
         let mut table = self.table();
         let pruning = table.cookie_prunings;
@@ -339,6 +339,9 @@ impl Kernel {
         loop {
             match table.cookies.get_mut(&(serial, cookie)) {
                 Some(named) if *named.name == *name => {
+                    if named.removed == Some(pruning) {
+                        return;
+                    }
                     named.removed = Some(pruning);
                     break;
                 }
@@ -346,6 +349,11 @@ impl Kernel {
                 // them, so its entry is still on this chain.
                 Some(_) => cookie = following(cookie),
                 None if cookie == hashed => {
+                    let active = table.paged_directories.contains(&serial)
+                        || table.directories.values().any(|(dir, _)| *dir == serial);
+                    if !active {
+                        return;
+                    }
                     table.cookies_refused.remove(&(serial, cookie));
                     table.cookies.insert(
                         (serial, cookie),

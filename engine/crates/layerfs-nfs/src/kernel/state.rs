@@ -11,7 +11,7 @@ use layerfs_overlay::KernelMount;
 use layerfs_vfs::ports::mount::{Fence, MountServices, RequestServices};
 use layerfs_vfs::{requests::MutationFailure, ViewStat};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     sync::{
         atomic::{AtomicU64, AtomicUsize, Ordering},
         Arc, Condvar, Mutex, MutexGuard,
@@ -106,6 +106,10 @@ pub(crate) struct Table {
     /// Names marked removed since the last pruning. At most the export's
     /// `cookies_held` are, so what one pruning keeps for them is bounded.
     pub cookies_removed: usize,
+    /// Directories that have issued multi-page listing cookies (`!at_end` or
+    /// `cookie > 2`), bounded FIFO by `paged_order`.
+    pub paged_directories: HashSet<u64>,
+    pub paged_order: VecDeque<u64>,
     /// (directory serial, cookie) pairs that a listing of the whole
     /// directory found no name for: refused again without a listing, until
     /// a reply gives a name that cookie, a name is made in the directory or
@@ -207,6 +211,27 @@ impl Table {
                 self.by_name.remove(&named);
             }
         }
+    }
+    /// Marks directory `serial` as having issued multi-page listing cookies,
+    /// evicting the oldest entries FIFO past `limit`.
+    pub(crate) fn note_paged_directory(&mut self, serial: u64, limit: usize) {
+        if !self.paged_directories.insert(serial) {
+            return;
+        }
+        self.paged_order.push_back(serial);
+        while self.paged_directories.len() > limit {
+            let Some(oldest) = self.paged_order.pop_front() else {
+                break;
+            };
+            self.paged_directories.remove(&oldest);
+        }
+        if self.paged_order.len() > limit.saturating_mul(2) {
+            self.paged_order
+                .retain(|id| self.paged_directories.contains(id));
+        }
+    }
+    pub(crate) fn forget_paged_directory(&mut self, serial: u64) {
+        self.paged_directories.remove(&serial);
     }
 }
 /// One kernel mount served over NFS: its ports and its synthetic kernel state.
