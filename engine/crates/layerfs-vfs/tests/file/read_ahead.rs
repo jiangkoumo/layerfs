@@ -414,6 +414,44 @@ fn a_read_ahead_counts_only_the_chunks_the_cache_lacks() {
     assert!(demands.is_empty(), "{demands:?}");
 }
 
+#[test]
+fn read_ahead_worker_failure_does_not_strand_later_reads() {
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    };
+    let f = fixture_with(noise(LARGE));
+    let (base, recording, _) = open(&f, 64 * MIB);
+    assert_eq!(read(&base, 8, 0, READ), f.bytes[..READ as usize]);
+    assert_eq!(
+        read(&base, 8, READ.into(), READ),
+        f.bytes[READ as usize..2 * READ as usize]
+    );
+    let failed_worker = Arc::new(AtomicBool::new(false));
+    let seen = failed_worker.clone();
+    *recording.during.lock().unwrap() = Some(Box::new(move || {
+        if std::thread::current().name() == Some("layerfs-vfs-prefetch") {
+            seen.store(true, Ordering::Release);
+            panic!("review: injected background provider panic");
+        }
+    }));
+    let (send, receive) = mpsc::channel();
+    std::thread::spawn(move || {
+        for offset in (2 * READ as usize..LARGE).step_by(READ as usize) {
+            assert_eq!(
+                read(&base, 8, offset as u64, READ),
+                f.bytes[offset..offset + READ as usize]
+            );
+        }
+        let _ = send.send(());
+    });
+    let completed = receive.recv_timeout(Duration::from_secs(20));
+    let panicked = failed_worker.load(Ordering::Acquire);
+    println!("background_worker_panicked={panicked} later_reads={completed:?}");
+    assert!(panicked);
+    assert_eq!(completed, Ok(()));
+}
+
 /// layerfs-project#272 P4a measurement, run by hand, one cold sample per case:
 /// `cargo test -p layerfs-vfs --test file read_ahead::p4a_probe -- --ignored
 /// --nocapture`. `P4A_DELAY_MS` waits that long before every demand (default

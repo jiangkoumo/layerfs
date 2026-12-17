@@ -24,6 +24,7 @@ struct PrefetchQueue {
     sync_active: Vec<(u64, thread::ThreadId, ObjectId, Range<u64>)>,
     next_sync_id: u64,
     closed: bool,
+    worker_exited: bool,
 }
 
 pub(crate) struct SyncGuard {
@@ -55,6 +56,7 @@ impl Prefetcher {
                     sync_active: Vec::new(),
                     next_sync_id: 0,
                     closed: false,
+                    worker_exited: false,
                 }),
                 Condvar::new(),
                 Condvar::new(),
@@ -78,7 +80,7 @@ impl Prefetcher {
         let (lock, wake, _) = &*self.queue;
         {
             let q = lock.lock().unwrap_or_else(|poison| poison.into_inner());
-            if q.closed || q.pending.is_some() || q.active.is_some() {
+            if q.closed || q.worker_exited || q.pending.is_some() || q.active.is_some() {
                 return false;
             }
         }
@@ -87,6 +89,13 @@ impl Prefetcher {
                 .thread
                 .lock()
                 .unwrap_or_else(|poison| poison.into_inner());
+            if slot.as_ref().is_some_and(JoinHandle::is_finished) {
+                if let Some(handle) = slot.take() {
+                    drop(handle.join());
+                }
+                retire_worker(&self.queue);
+                return false;
+            }
             if slot.is_none() {
                 let queue = self.queue.clone();
                 match thread::Builder::new()
@@ -99,7 +108,7 @@ impl Prefetcher {
             }
         }
         let mut q = lock.lock().unwrap_or_else(|poison| poison.into_inner());
-        if q.closed || q.pending.is_some() || q.active.is_some() {
+        if q.closed || q.worker_exited || q.pending.is_some() || q.active.is_some() {
             return false;
         }
         q.pending = Some(job);
@@ -152,10 +161,34 @@ impl Drop for Prefetcher {
     }
 }
 
+fn retire_worker(queue: &(Mutex<PrefetchQueue>, Condvar, Condvar)) {
+    let (lock, _, done) = queue;
+    let dropped = {
+        let mut q = lock.lock().unwrap_or_else(|poison| poison.into_inner());
+        q.worker_exited = true;
+        q.active = None;
+        q.pending.take()
+    };
+    done.notify_all();
+    drop(dropped);
+}
+
 fn prefetch_loop(queue: Arc<(Mutex<PrefetchQueue>, Condvar, Condvar)>) {
+    // Once the single worker exits (including panic unwind), reject further
+    // async jobs and wake all waiters so foreground reads fall back to sync/demand.
+    struct WorkerGuard<'a>(&'a (Mutex<PrefetchQueue>, Condvar, Condvar));
+    impl Drop for WorkerGuard<'_> {
+        fn drop(&mut self) {
+            retire_worker(self.0);
+        }
+    }
     struct ActiveGuard<'a>(&'a (Mutex<PrefetchQueue>, Condvar, Condvar));
     impl Drop for ActiveGuard<'_> {
         fn drop(&mut self) {
+            if thread::panicking() {
+                retire_worker(self.0);
+                return;
+            }
             let (lock, _, done) = self.0;
             {
                 let mut q = lock.lock().unwrap_or_else(|poison| poison.into_inner());
@@ -164,6 +197,7 @@ fn prefetch_loop(queue: Arc<(Mutex<PrefetchQueue>, Condvar, Condvar)>) {
             done.notify_all();
         }
     }
+    let _worker = WorkerGuard(&queue);
     let (lock, wake, _) = &*queue;
     loop {
         let job = {
