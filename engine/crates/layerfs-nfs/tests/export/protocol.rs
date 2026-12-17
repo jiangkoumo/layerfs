@@ -77,6 +77,47 @@ fn xdr_round_trips_with_padding() {
     assert_eq!(reader.u32(), Ok(9));
     assert_eq!(reader.opaque(5), Ok(&b"hello"[..]));
     assert_eq!(reader.remaining(), 0);
+
+    // Simulate multi-window READ rollback: window 1 succeeds (len % 4 in 0..=3),
+    // window 2 appends partial bytes into `raw_mut()` then fails and truncates
+    // back to `before`, patching count/eof/len and padding only once at the end.
+    for w1_len in 4usize..=7usize {
+        let mut out = Writer::new();
+        out.u32(77); // prior RPC reply prefix kept intact
+        let saved = out.len();
+        out.u32(0).bool(false);
+        let count_pos = out.len();
+        out.u32(0);
+        let eof_pos = out.len();
+        out.bool(false);
+        let len_pos = out.len();
+        out.u32(0);
+        let data_start = out.len();
+        let w1: Vec<u8> = (0..w1_len).map(|i| (i as u8) + 0x41).collect();
+        out.raw_mut().extend_from_slice(&w1);
+        let before = out.len();
+        // Window 2 partially appends garbage, then fails and rolls back to `before`.
+        out.raw_mut().extend_from_slice(b"partial-window-2");
+        out.truncate(before);
+        let total = out.len() - data_start;
+        out.patch_u32(count_pos, total as u32);
+        out.patch_u32(eof_pos, 0);
+        out.patch_u32(len_pos, total as u32);
+        out.finish_pad(total);
+
+        let bytes = out.into_bytes();
+        let pad_len = (4 - (w1_len % 4)) % 4;
+        assert_eq!(bytes.len(), saved + 20 + w1_len + pad_len);
+        assert!(bytes[saved + 20 + w1_len..].iter().all(|b| *b == 0));
+        let mut r = Reader::new(&bytes);
+        assert_eq!(r.u32(), Ok(77));
+        assert_eq!(r.u32(), Ok(0));
+        assert_eq!(r.bool(), Ok(false));
+        assert_eq!(r.u32(), Ok(w1_len as u32));
+        assert_eq!(r.bool(), Ok(false));
+        assert_eq!(r.opaque(w1_len), Ok(w1.as_slice()));
+        assert_eq!(r.remaining(), 0);
+    }
 }
 
 #[test]

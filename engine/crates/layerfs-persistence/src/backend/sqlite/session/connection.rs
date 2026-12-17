@@ -593,7 +593,31 @@ impl Session {
                     vec![],
                     &state.work,
                 )?;
-                query::run(conn, "PRAGMA cache_size=-16384", vec![], &state.work)?;
+                let cache_result = {
+                    #[cfg(feature = "store-fault")]
+                    {
+                        if crate::backend::fault::error(
+                            crate::backend::fault::FaultPoint::ReadMmapCacheError,
+                        ) {
+                            Err(BackendError::Unknown)
+                        } else {
+                            query::run(conn, "PRAGMA cache_size=-16384", vec![], &state.work)
+                        }
+                    }
+                    #[cfg(not(feature = "store-fault"))]
+                    {
+                        query::run(conn, "PRAGMA cache_size=-16384", vec![], &state.work)
+                    }
+                };
+                if let Err(err) = cache_result {
+                    let _ = query::run(
+                        conn,
+                        &format!("PRAGMA mmap_size={}", self.profile.mmap_size),
+                        vec![],
+                        &state.work,
+                    );
+                    return Err(err);
+                }
                 Ok(())
             })();
             if result.as_ref().err() == Some(&BackendError::Unknown) {
@@ -601,6 +625,24 @@ impl Session {
             }
             result
         })
+    }
+    pub(crate) fn mmap_and_cache(&self) -> Result<(i64, i64), BackendError> {
+        let _turn = self
+            .admission
+            .enter(layerfs_telemetry::timer::waits::Wait::Reader)?;
+        let state = self.state();
+        if state.quarantined {
+            return Err(BackendError::Unknown);
+        }
+        self.check_identity()?;
+        let conn: &Connection = &state.connection;
+        let integer = |name| {
+            query::run(conn, &format!("PRAGMA {name}"), vec![], &state.work)?
+                .first()
+                .ok_or(BackendError::Integrity)?
+                .get::<i64>(0)
+        };
+        Ok((integer("mmap_size")?, integer("cache_size")?))
     }
     pub(crate) fn diagnostics(&self) -> Result<SqlWork, BackendError> {
         // Counters are read under the state lock alone: a held publication

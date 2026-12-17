@@ -353,3 +353,84 @@ fn sqlite_idle_checkpoint_restores_fullfsync_while_unwinding() {
     );
     assert!(StoreFile::checkpoint(&*handles.storage).unwrap());
 }
+
+#[test]
+fn sqlite_enable_read_mmap_second_pragma_failure_isolates_handle() {
+    let _serial = FAULT_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let temp = Temp::new("read-mmap-second-pragma-fault");
+    let path = temp.join("store.sqlite");
+    let handles = sqlite_store(&path);
+    let storage = Storage::new(handles.storage.clone()).expect("storage");
+    let object = layerfs_content::FinalizedObject::new(
+        layerfs_content::ObjectRole::FileState,
+        layerfs_content::object::codec::encode_bytes_object(b"mmap-isolation").unwrap(),
+    )
+    .unwrap();
+    let save = storage.begin_save().unwrap();
+    save.accept(object.clone()).unwrap();
+    save.finish().unwrap();
+
+    let reader = SqliteHandles::open_read_only(
+        PersistenceConfig::sqlite(&path).with_sqlite_profile(SqlitePersistenceProfile::Normal),
+        b"checkpointer-fault",
+        [51; 32],
+    )
+    .expect("open read-only Store handle");
+    assert_eq!(
+        layerfs_persistence::internals::sqlite_mmap_and_cache(&reader).unwrap(),
+        (0, -2048)
+    );
+
+    {
+        let _guard = arm_error(FaultPoint::ReadMmapCacheError);
+        assert!(matches!(
+            reader.enable_read_mmap(2_147_418_112),
+            Err(layerfs_storage::port::PersistenceError::Uncertain)
+        ));
+    }
+
+    // The failed handle is quarantined/isolated and cannot be reused half-configured.
+    assert!(matches!(
+        reader.enable_read_mmap(2_147_418_112),
+        Err(layerfs_storage::port::PersistenceError::Uncertain)
+    ));
+    assert!(matches!(
+        layerfs_persistence::internals::sqlite_mmap_and_cache(&reader),
+        Err(layerfs_persistence::internals::BackendError::Unknown)
+    ));
+    use layerfs_storage::port::{PackPersistence, PersistenceError};
+    assert!(matches!(
+        reader.storage.locate(&[object.id()], &mut Vec::new()),
+        Err(PersistenceError::Uncertain)
+    ));
+    assert!(matches!(
+        Storage::new(reader.storage.clone()),
+        Err(layerfs_storage::StorageError::UnknownOutcome { .. })
+    ));
+
+    // A fresh read-only handle opens clean and configures both PRAGMAs normally.
+    let clean = SqliteHandles::open_read_only(
+        PersistenceConfig::sqlite(&path).with_sqlite_profile(SqlitePersistenceProfile::Normal),
+        b"checkpointer-fault",
+        [51; 32],
+    )
+    .expect("open fresh read-only Store handle");
+    assert_eq!(
+        layerfs_persistence::internals::sqlite_mmap_and_cache(&clean).unwrap(),
+        (0, -2048)
+    );
+    clean.enable_read_mmap(2_147_418_112).unwrap();
+    assert_eq!(
+        layerfs_persistence::internals::sqlite_mmap_and_cache(&clean).unwrap(),
+        (2_147_418_112, -16384)
+    );
+    let clean_storage = Storage::new(clean.storage.clone()).expect("clean storage");
+    assert_eq!(
+        clean_storage
+            .reader()
+            .unwrap()
+            .read_objects(&[object.id()])
+            .unwrap()[0],
+        object.canonical()
+    );
+}
