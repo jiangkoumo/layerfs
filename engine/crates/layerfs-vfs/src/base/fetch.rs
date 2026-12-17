@@ -639,6 +639,11 @@ impl CanonicalClient {
     pub(crate) fn directory_count(&self, root: ObjectId) -> ContentResult<Option<u64>> {
         Ok(self.state()?.counts.get(root))
     }
+    /// The remembered child-directory counts of `roots`, in order.
+    pub(crate) fn directory_counts(&self, roots: &[ObjectId]) -> ContentResult<Vec<Option<u64>>> {
+        let mut state = self.state()?;
+        Ok(roots.iter().map(|root| state.counts.get(*root)).collect())
+    }
     /// Remembers one count a Commit constructed, without counting a scan.
     pub(crate) fn remember_constructed_count(
         &self,
@@ -650,9 +655,18 @@ impl CanonicalClient {
     }
     /// Remembers one derived count; the least recently used one makes room.
     pub(crate) fn remember_directory_count(&self, root: ObjectId, count: u64) -> ContentResult<()> {
+        self.remember_directory_counts(&[(root, count)])
+    }
+    /// Remembers derived counts for a batch of directories under one lock.
+    pub(crate) fn remember_directory_counts(
+        &self,
+        entries: &[(ObjectId, u64)],
+    ) -> ContentResult<()> {
         let mut state = self.state()?;
-        state.counts.insert(root, count);
-        state.work.directory_count_scans = state.work.directory_count_scans.saturating_add(1);
+        for &(root, count) in entries {
+            state.counts.insert(root, count);
+            state.work.directory_count_scans = state.work.directory_count_scans.saturating_add(1);
+        }
         Ok(())
     }
 }

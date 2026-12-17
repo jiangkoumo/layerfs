@@ -36,6 +36,7 @@ fn decide(b: &Bench, mount: KernelMount, request: u64, serial: u64) -> Option<Ke
                 KernelReadOperation::Lookup {
                     parent: 1,
                     name: common::name(["empty", "moving"][serial as usize]),
+                    held: None,
                 },
                 Arc::new(facts.clone()),
             ),
@@ -547,6 +548,7 @@ fn a_local_window_shows_its_rows_without_a_store_reader() {
             KernelReadOperation::Lookup {
                 parent: 1,
                 name: common::name("all-local"),
+                held: None,
             },
             Arc::new(VisitFacts::default()),
         )
@@ -576,6 +578,186 @@ fn a_local_window_shows_its_rows_without_a_store_reader() {
         before,
         "a local window reads nothing"
     );
+    b.overlay
+        .close_kernel_directory(directory.mount(), directory.serial(), directory.owner_id())
+        .unwrap();
+    b.overlay.revoke_kernel_mount(mount).unwrap();
+}
+
+/// A root with `dirs` subdirectories `d0000..`, mixing empty dirs, files-only
+/// dirs, nested-subdir dirs, and one multi-level directory so both leaf-only
+/// and branch-descending paths in `subdirs_batch` are exercised.
+fn wide_subdir_fixture(dirs: u64) -> common::Fixture {
+    let store = common::Store::default();
+    let scope = scope_for_seed([77; 32]);
+    let dir_meta = InodeMetadata::Inline(PortableMetadata {
+        mode: 0o755,
+        mtime_seconds: 7,
+        mtime_nanoseconds: 3,
+    });
+    let file_meta = InodeMetadata::Inline(PortableMetadata {
+        mode: 0o644,
+        mtime_seconds: 7,
+        mtime_nanoseconds: 3,
+    });
+    let shared_file = common::file(&store, b"leaf");
+    let mut inodes = vec![InodeUpdate {
+        serial: 1,
+        value: InodeValue {
+            kind: InodeKind::Directory,
+            content_root: ObjectId::for_bytes(b"root"),
+            metadata_root: dir_meta,
+            namespace_ref_count: 0,
+        },
+    }];
+    let mut next_serial = 2_u64;
+    let mut root_changes = Vec::with_capacity(dirs as usize);
+    let mut dir_updates = Vec::with_capacity(dirs as usize + 1);
+    for i in 0..dirs {
+        let dir_serial = next_serial;
+        next_serial += 1;
+        inodes.push(InodeUpdate {
+            serial: dir_serial,
+            value: InodeValue {
+                kind: InodeKind::Directory,
+                content_root: ObjectId::for_bytes(&dir_serial.to_le_bytes()),
+                metadata_root: dir_meta,
+                namespace_ref_count: 0,
+            },
+        });
+        root_changes.push((common::name(&format!("d{i:04}")), Some(dir_serial)));
+        let mut children = Vec::new();
+        let files = if i == dirs / 2 {
+            400
+        } else if i % 10 != 0 {
+            1
+        } else {
+            0
+        };
+        for j in 0..files {
+            let f = next_serial;
+            next_serial += 1;
+            inodes.push(InodeUpdate {
+                serial: f,
+                value: InodeValue {
+                    kind: InodeKind::RegularFile,
+                    content_root: shared_file,
+                    metadata_root: file_meta,
+                    namespace_ref_count: 0,
+                },
+            });
+            children.push((common::name(&format!("f{j:03}")), Some(f)));
+        }
+        if i % 5 == 0 && i % 10 != 0 {
+            let sub_count = (i % 3) + 1;
+            for k in 0..sub_count {
+                let sub = next_serial;
+                next_serial += 1;
+                inodes.push(InodeUpdate {
+                    serial: sub,
+                    value: InodeValue {
+                        kind: InodeKind::Directory,
+                        content_root: ObjectId::for_bytes(&sub.to_le_bytes()),
+                        metadata_root: dir_meta,
+                        namespace_ref_count: 0,
+                    },
+                });
+                children.push((common::name(&format!("s{k}")), Some(sub)));
+                dir_updates.push(DirectoryUpdate {
+                    parent: sub,
+                    changes: Vec::new(),
+                });
+            }
+        }
+        dir_updates.push(DirectoryUpdate {
+            parent: dir_serial,
+            changes: children,
+        });
+    }
+    dir_updates.push(DirectoryUpdate {
+        parent: 1,
+        changes: root_changes,
+    });
+    dir_updates.sort_by_key(|update| update.parent);
+    let new: Vec<u64> = (1..next_serial).collect();
+    let mut sink = store.clone();
+    let mut objects = FilesystemObjects::new(&store, &mut sink);
+    let root = build_filesystem(
+        &mut objects,
+        &FilesystemInput {
+            base: None,
+            scope,
+            root_serial: 1,
+            directories: &dir_updates,
+            inodes: &inodes,
+            new_inodes: &new,
+            resources: FilesystemResources::default(),
+        },
+        None,
+    )
+    .unwrap()
+    .root;
+    common::Fixture {
+        store,
+        root,
+        scope,
+        bytes: Vec::new(),
+    }
+}
+
+#[test]
+fn a_thousand_subdirectories_window_batches_child_directory_counts() {
+    use std::sync::atomic::Ordering;
+    let b = Bench::over(
+        "kernel-directory-1000-subdirs",
+        wide_subdir_fixture(1_000),
+        16 << 20,
+    );
+    let baseline = Bench::over(
+        "kernel-directory-1000-baseline",
+        wide_subdir_fixture(1_000),
+        16 << 20,
+    );
+    let mount = b.overlay.create_kernel_mount(1).unwrap();
+    let directory = open(&b, mount, 1, 1);
+
+    // Warm root listing & subdir inodes via plain READDIR (derives no child subdir counts;
+    // only the root directory's own count is remembered by `entries`), so the subsequent
+    // READDIRPLUS isolates the subdir link-count batches.
+    let plain = visit(&b, directory, 2, None).unwrap();
+    let plain_batch = plain.finish(Some(&b.workspace.base().unwrap())).unwrap();
+    assert_eq!(plain_batch.entries.len(), 1_000);
+    assert_eq!(b.cache.diagnostics().unwrap().directory_counts, 1);
+
+    let store = &b.fixture.store;
+    let before = store.batches.load(Ordering::Relaxed);
+    let window = visit_with(&b, directory, 2, None, true).unwrap();
+    let base = b.workspace.base().unwrap();
+    let listed = window.finish_with(Some(&base), true).unwrap();
+    let batches = store.batches.load(Ordering::Relaxed) - before;
+
+    assert_eq!(listed.entries.len(), 1_000);
+    // 1 root + 901 non-empty subdirs (the 99 empty subdirs answer 0 without reading or caching).
+    assert_eq!(b.cache.diagnostics().unwrap().directory_counts, 902);
+    assert!(
+        batches <= 5,
+        "expected <= 5 upstream batches for 1,000 subdirs, got {batches}"
+    );
+    let baseline_base = baseline.workspace.base().unwrap();
+    for entry in &listed.entries {
+        let stat = entry.stat.as_ref().expect("entry stat");
+        let expected_value = baseline_base.inode(entry.serial).unwrap().value;
+        let expected_subdirs = baseline_base.subdirs(expected_value).unwrap();
+        assert_eq!(stat.subdirs, expected_subdirs, "subdir {:?}", entry.name);
+    }
+
+    // Re-reading hits remembered counts with 0 Store batches.
+    let before_warm = store.batches.load(Ordering::Relaxed);
+    let warm = visit_with(&b, directory, 2, None, true).unwrap();
+    let warm_listed = warm.finish_with(Some(&base), true).unwrap();
+    assert_eq!(warm_listed.entries, listed.entries);
+    assert_eq!(store.batches.load(Ordering::Relaxed) - before_warm, 0);
+
     b.overlay
         .close_kernel_directory(directory.mount(), directory.serial(), directory.owner_id())
         .unwrap();
