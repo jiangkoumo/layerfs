@@ -69,8 +69,7 @@ pub fn pressure_from_ratio(total_bytes: u64, available_bytes: u64) -> MemoryPres
     if total_bytes == 0 {
         return MemoryPressure::Normal;
     }
-    let critical_floor = (total_bytes / 16).min(128 * 1024 * 1024);
-    if available_bytes <= (total_bytes / 16) || available_bytes < critical_floor {
+    if available_bytes <= total_bytes / 16 {
         MemoryPressure::Critical
     } else if available_bytes <= (total_bytes / 6) || available_bytes < 512 * 1024 * 1024 {
         MemoryPressure::Warn
@@ -131,19 +130,13 @@ struct SignalState {
 
 /// Shared signal woken either by [`PressureMonitor::wake`] or a macOS
 /// libdispatch memory-pressure notification.
+#[derive(Default)]
 pub(super) struct PressureSignal {
     state: Mutex<SignalState>,
     changed: Condvar,
 }
 
 impl PressureSignal {
-    fn new() -> Self {
-        Self {
-            state: Mutex::new(SignalState::default()),
-            changed: Condvar::new(),
-        }
-    }
-
     fn wake(&self) {
         let mut guard = self
             .state
@@ -188,7 +181,7 @@ impl PressureMonitor {
     /// Creates a new monitor registered for kernel VM pressure events when
     /// supported by this platform.
     pub fn new() -> io::Result<Self> {
-        let signal = Arc::new(PressureSignal::new());
+        let signal = Arc::new(PressureSignal::default());
         #[cfg(target_os = "macos")]
         let _darwin = super::darwin::DarwinPressureSource::new(Arc::clone(&signal))?;
         Ok(Self {

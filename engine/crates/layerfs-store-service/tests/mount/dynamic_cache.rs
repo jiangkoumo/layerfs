@@ -2,7 +2,8 @@
 //! budgeting (`layerfs_store_service::workspace::owner`).
 use layerfs_os::process::{MemoryInfo, MemoryPressure};
 use layerfs_overlay::ProfileConfig;
-use layerfs_store_service::{Owner, OwnerConfig, ServiceClass};
+use layerfs_store_service::{Owner, OwnerClient, OwnerConfig, ServiceClass};
+use layerfs_vfs::Route;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -48,6 +49,19 @@ fn start_owner(dir: &TempDir, ceiling_kib: u32, namespaces: usize) -> Owner {
     .unwrap()
 }
 
+fn open_mounts(client: &OwnerClient, first: u8, count: u8) -> Vec<Route> {
+    (first..first + count)
+        .map(|idx| client.open(None, [idx; 32], [idx; 32]).unwrap())
+        .collect()
+}
+
+fn sum_cache_size(owner: &Owner, routes: &[Route]) -> u32 {
+    routes
+        .iter()
+        .map(|r| (-owner.query_overlay_cache_size(r.namespace()).unwrap()) as u32)
+        .sum()
+}
+
 #[test]
 fn few_mounts_get_64mib_and_20_mounts_stay_strictly_bounded() {
     let dir = TempDir::new("20mounts");
@@ -70,17 +84,12 @@ fn few_mounts_get_64mib_and_20_mounts_stay_strictly_bounded() {
     assert_eq!(owner.query_overlay_cache_size(r1.namespace()), Some(-65536));
 
     let mut routes = vec![r1];
-    for idx in 2..=20u8 {
-        routes.push(client.open(None, [idx; 32], [idx; 32]).unwrap());
-    }
+    routes.extend(open_mounts(&client, 2, 19));
 
     let st_norm20 = owner
         .rebalance_cache_with_memory(Some(normal_16g), 0)
         .unwrap();
-    let total_norm_kib: u32 = routes
-        .iter()
-        .map(|r| (-owner.query_overlay_cache_size(r.namespace()).unwrap()) as u32)
-        .sum();
+    let total_norm_kib = sum_cache_size(&owner, &routes);
     assert!(
         total_norm_kib <= st_norm20.total_budget_kib,
         "20 normal mounts exceeded budget: {total_norm_kib} > {}",
@@ -91,10 +100,7 @@ fn few_mounts_get_64mib_and_20_mounts_stay_strictly_bounded() {
     let st_warn20 = owner
         .rebalance_cache_with_memory(Some(warn_16g), 0)
         .unwrap();
-    let total_warn_kib: u32 = routes
-        .iter()
-        .map(|r| (-owner.query_overlay_cache_size(r.namespace()).unwrap()) as u32)
-        .sum();
+    let total_warn_kib = sum_cache_size(&owner, &routes);
     assert!(
         total_warn_kib <= st_warn20.total_budget_kib,
         "20 warn mounts exceeded budget: {total_warn_kib} > {}",
@@ -117,10 +123,7 @@ fn idle_mounts_shrink_while_busy_mount_wakes_and_wins_capacity() {
     let normal_16g = mem(16, 8192, MemoryPressure::Normal);
     owner.rebalance_cache_with_memory(Some(normal_16g), 0);
 
-    let mut routes = Vec::new();
-    for idx in 1..=20u8 {
-        routes.push(client.open(None, [idx; 32], [idx; 32]).unwrap());
-    }
+    let routes = open_mounts(&client, 1, 20);
 
     // Advance past IDLE_AFTER_NORMAL_MS: all 20 mounts shrink to 1 MiB.
     let idle_status = owner
@@ -177,10 +180,7 @@ fn idle_mounts_shrink_while_busy_mount_wakes_and_wins_capacity() {
         .query_overlay_cache_size(routes[1].namespace())
         .unwrap()) as u32;
     assert!(k0 > k1, "heavy mount {k0} should exceed light mount {k1}");
-    let total_tight: u32 = routes
-        .iter()
-        .map(|r| (-owner.query_overlay_cache_size(r.namespace()).unwrap()) as u32)
-        .sum();
+    let total_tight = sum_cache_size(&owner, &routes);
     assert!(total_tight <= tight_status.total_budget_kib);
 
     owner.stop().unwrap();
@@ -245,9 +245,7 @@ fn live_host_memory_controls_1_vs_20_mounts() {
     }
 
     let mut routes = vec![r1];
-    for idx in 2..=20u8 {
-        routes.push(client.open(None, [idx; 32], [idx; 32]).unwrap());
-    }
+    routes.extend(open_mounts(&client, 2, 19));
     let st20_before = owner.cache_status().unwrap();
     let per_mount: Vec<u32> = routes
         .iter()
@@ -318,4 +316,75 @@ fn budget_math_handles_ceilings_scale_and_weighted_contention() {
         &m256,
     );
     assert!(p256_crit.targets_kib.iter().sum::<u32>() <= p256_crit.regime.total_budget_kib);
+}
+
+#[test]
+fn budget_math_below_mount_count_stays_within_budget() {
+    use layerfs_store_service::workspace::owner::roster::cache_budget::{
+        compute_budgets, MountActivity,
+    };
+    let mounts: Vec<_> = (1..=1025)
+        .map(|namespace| MountActivity {
+            namespace,
+            last_active_ms: 0,
+            activity_work: 0,
+            in_flight: false,
+        })
+        .collect();
+    let memory = Some(MemoryInfo {
+        total_bytes: 1024,
+        available_bytes: 0,
+        pressure: MemoryPressure::Normal,
+    });
+    let plan = compute_budgets(65536, memory, 5000, &mounts);
+    let sum: u32 = plan.targets_kib.iter().sum();
+    assert_eq!(plan.targets_kib.len(), 1025);
+    assert!(plan.targets_kib.iter().all(|&kib| kib >= 1));
+    assert!(sum <= plan.regime.total_budget_kib);
+}
+
+#[test]
+fn held_mount_during_ninth_open_stays_within_budget() {
+    use std::sync::mpsc::sync_channel;
+    let dir = TempDir::new("held-ninth");
+    let owner = start_owner(&dir, 65536, 64);
+    let client = owner.client();
+    let normal = mem(16, 8192, MemoryPressure::Normal);
+    owner.rebalance_cache_with_memory(Some(normal), 0);
+    let mut routes = open_mounts(&client, 1, 8);
+    let before = owner.rebalance_cache_with_memory(Some(normal), 0).unwrap();
+    assert_eq!(
+        before.mounts.iter().map(|m| m.applied_kib).sum::<u32>(),
+        524288
+    );
+    let held = routes[0];
+    let ws = client.workspace_client(held).unwrap();
+    let (ready_send, ready_recv) = sync_channel(1);
+    let (read_send, read_recv) = sync_channel(1);
+    let (result_send, result_recv) = sync_channel(1);
+    let worker = std::thread::spawn(move || {
+        ws.call(held, ServiceClass::General, None, move |db| {
+            ready_send.send(()).unwrap();
+            read_recv.recv_timeout(Duration::from_secs(5)).unwrap();
+            result_send
+                .send(-db.query_cache_size().unwrap() as u32)
+                .unwrap();
+            Ok(())
+        })
+        .unwrap();
+    });
+    ready_recv.recv_timeout(Duration::from_secs(5)).unwrap();
+    routes.extend(open_mounts(&client, 9, 1));
+    let status = owner.rebalance_cache_with_memory(Some(normal), 0).unwrap();
+    let other = sum_cache_size(&owner, &routes[1..]);
+    read_send.send(()).unwrap();
+    let held_kib = result_recv.recv_timeout(Duration::from_secs(5)).unwrap();
+    worker.join().unwrap();
+    let sum = other + held_kib;
+    owner.stop().unwrap();
+    assert!(
+        sum <= status.total_budget_kib,
+        "applied PRAGMA sum {sum} > budget {}",
+        status.total_budget_kib
+    );
 }

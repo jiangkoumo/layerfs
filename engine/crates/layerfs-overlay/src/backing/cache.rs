@@ -31,8 +31,9 @@ impl Overlay {
         Ok(val)
     }
 
-    /// Asks SQLite to free purgeable page-cache pages on the process cache
-    /// group (`sqlite3_db_release_memory`) without counting as a write.
+    /// Asks SQLite to free purgeable page-cache pages on this connection
+    /// (`sqlite3_db_release_memory`); other connections keep their pages.
+    /// Does not count as a write.
     pub fn release_cache_memory(&self) -> OverlayResult<()> {
         self.connection.release_memory()?;
         Ok(())

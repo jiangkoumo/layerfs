@@ -212,14 +212,30 @@ impl Workspaces {
             .unwrap_or_else(|| Path::new("."))
             .join(format!("{namespace}.sqlite"));
         let shared = Arc::new(Shared::new(namespace, self.reclaimer.clone()));
-        let owner =
-            match Owner::start_copy(&path, &self.template, self.profile, shared.clone()).result {
-                Ok(owner) => owner,
-                Err(cause) => return Err(self.fail(namespace, cause)),
-            };
+        let (pager_kib, open_guard) = self.cache.begin_open(namespace, shared.clone());
+        let profile = ProfileConfig {
+            pager_kib,
+            ..self.profile
+        };
+        let started = Owner::start_copy(&path, &self.template, profile, shared.clone()).result;
+        drop(open_guard);
+        let owner = match started {
+            Ok(owner) => owner,
+            Err(cause) => {
+                shared.cache.finish_open();
+                self.cache.unregister(namespace);
+                return Err(self.fail(namespace, cause));
+            }
+        };
+        shared.cache.finish_open();
         let backing = match Backing::new(path, namespace, incarnation, Arc::downgrade(self)) {
             Ok(backing) => Arc::new(backing),
-            Err(cause) => return Err(self.fail(namespace, OwnerError::Io(cause))),
+            Err(cause) => {
+                if owner.stop().is_ok() {
+                    self.cache.unregister(namespace);
+                }
+                return Err(self.fail(namespace, OwnerError::Io(cause)));
+            }
         };
         shared
             .state
@@ -238,7 +254,6 @@ impl Workspaces {
                     incarnation,
                 },
             );
-        self.cache.register(namespace, shared);
         self.cache.rebalance_now();
         self.cache.wake();
         Ok(client)
@@ -355,8 +370,10 @@ impl Workspaces {
             owner
         };
         let client = owner.client();
-        self.cache.unregister(namespace);
         let result = owner.stop();
+        if result.is_ok() {
+            self.cache.unregister(namespace);
+        }
         self.cache.rebalance_now();
         self.cache.wake();
         let mut observed = client.diagnostics()?;

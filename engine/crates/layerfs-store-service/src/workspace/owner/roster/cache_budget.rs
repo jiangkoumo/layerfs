@@ -56,7 +56,7 @@ pub fn regime_budget(ceiling_kib: u32, memory: Option<MemoryInfo>) -> RegimeBudg
     let Some(info) = memory else {
         return RegimeBudget {
             pressure: MemoryPressure::Normal,
-            total_budget_kib: FALLBACK_BUDGET_KIB.max(ceiling.min(1)),
+            total_budget_kib: FALLBACK_BUDGET_KIB,
             idle_kib: IDLE_KIB_NORMAL.min(ceiling),
             idle_after_ms: IDLE_AFTER_NORMAL_MS,
             per_mount_cap_kib: ceiling,
@@ -132,18 +132,21 @@ pub fn compute_budgets(
     now_ms: u64,
     mounts: &[MountActivity],
 ) -> BudgetPlan {
-    let regime = regime_budget(ceiling_kib, memory);
-    let count = mounts.len();
-    if count == 0 {
+    let mut regime = regime_budget(ceiling_kib, memory);
+    let len = mounts.len();
+    if len == 0 {
         return BudgetPlan {
             regime,
             targets_kib: Vec::new(),
             next_idle_check_ms: None,
         };
     }
+    let count = u32::try_from(len).unwrap_or(u32::MAX);
+    // Each connection needs at least 1 KiB, so the budget floor is mount count.
+    regime.total_budget_kib = regime.total_budget_kib.max(count);
 
-    let mut targets = vec![0u32; count];
-    let per_slot_even = (regime.total_budget_kib / (count as u32)).max(1);
+    let mut targets = vec![0u32; len];
+    let per_slot_even = regime.total_budget_kib / count;
     let effective_idle = regime.idle_kib.min(per_slot_even).max(1);
 
     let mut busy_indices = Vec::new();
@@ -164,9 +167,8 @@ pub fn compute_budgets(
                 );
             }
         } else {
-            let idle_target = effective_idle.min(regime.per_mount_cap_kib).max(1);
-            targets[idx] = idle_target;
-            idle_used = idle_used.saturating_add(idle_target);
+            targets[idx] = effective_idle;
+            idle_used = idle_used.saturating_add(effective_idle);
         }
     }
 
@@ -181,9 +183,7 @@ pub fn compute_budgets(
     let mut remaining = regime.total_budget_kib.saturating_sub(idle_used);
     // Guarantee each busy mount at least its even idle-equivalent slice first
     // if total_budget permits, so busy mounts never fall below idle mounts.
-    let min_busy = effective_idle
-        .min(remaining / (busy_indices.len() as u32))
-        .min(regime.per_mount_cap_kib);
+    let min_busy = effective_idle.min(remaining / (busy_indices.len() as u32));
     if min_busy > 0 {
         for &idx in &busy_indices {
             targets[idx] = min_busy;

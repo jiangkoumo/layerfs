@@ -474,7 +474,7 @@ impl OwnerClient {
             wait = elapsed(waiting);
         };
         let db = state.db.as_deref().expect("open connection");
-        shared.cache.prepare_job(db, class);
+        shared.cache.prepare_job(shared, db, class);
         let performed = catch_unwind(AssertUnwindSafe(|| action(db, route)));
         let mut work = JobWork {
             jobs: 1,
@@ -485,7 +485,7 @@ impl OwnerClient {
         work.payload = db.payload_work().since(payload);
         work.lock_wait_ns = wait;
         work.hold_ns = elapsed(start);
-        shared.cache.finish_job(db);
+        shared.cache.finish_job(shared, db);
         // A quarantined engine can run no later maintenance step: that stop
         // is retained here, with no statement and no job.
         let quarantined = db.quarantined();
@@ -633,6 +633,7 @@ impl OwnerClient {
             .map_err(OwnerError::Overlay);
         let needs_maintenance = db.maintenance_pending();
         let disposals = db.take_open_disposals();
+        shared.cache.release_pending(db);
         shared.deferred.store(false, Ordering::Release);
         state.work.reply_attempts = state.work.reply_attempts.saturating_add(1);
         state.work.reply_hold_ns = state.work.reply_hold_ns.saturating_add(elapsed(start));
