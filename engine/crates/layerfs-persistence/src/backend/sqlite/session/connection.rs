@@ -585,22 +585,64 @@ impl Session {
                 return Err(BackendError::Unknown);
             }
             self.check_identity()?;
-            let result = (|| {
-                let conn: &Connection = &state.connection;
-                query::run(
-                    conn,
-                    &format!("PRAGMA mmap_size={bytes}"),
-                    vec![],
-                    &state.work,
-                )?;
-                query::run(conn, "PRAGMA cache_size=-16384", vec![], &state.work)?;
-                Ok(())
-            })();
-            if result.as_ref().err() == Some(&BackendError::Unknown) {
-                state.quarantined = true;
+            let conn: &Connection = &state.connection;
+            if let Err(err) = query::run(
+                conn,
+                &format!("PRAGMA mmap_size={bytes}"),
+                vec![],
+                &state.work,
+            ) {
+                if err == BackendError::Unknown {
+                    state.quarantined = true;
+                }
+                return Err(err);
             }
-            result
+            let cache_result = {
+                #[cfg(feature = "store-fault")]
+                {
+                    if crate::backend::fault::error(
+                        crate::backend::fault::FaultPoint::ReadMmapCacheError,
+                    ) {
+                        Err(BackendError::Unknown)
+                    } else if crate::backend::fault::error(
+                        crate::backend::fault::FaultPoint::ReadMmapCacheCapacityError,
+                    ) {
+                        Err(BackendError::Capacity)
+                    } else {
+                        query::run(conn, "PRAGMA cache_size=-16384", vec![], &state.work)
+                    }
+                }
+                #[cfg(not(feature = "store-fault"))]
+                {
+                    query::run(conn, "PRAGMA cache_size=-16384", vec![], &state.work)
+                }
+            };
+            if let Err(err) = cache_result {
+                // Any failure on the second PRAGMA leaves the connection
+                // half-configured; quarantine it so it can never be reused.
+                state.quarantined = true;
+                return Err(err);
+            }
+            Ok(())
         })
+    }
+    pub(crate) fn mmap_and_cache(&self) -> Result<(i64, i64), BackendError> {
+        let _turn = self
+            .admission
+            .enter(layerfs_telemetry::timer::waits::Wait::Reader)?;
+        let state = self.state();
+        if state.quarantined {
+            return Err(BackendError::Unknown);
+        }
+        self.check_identity()?;
+        let conn: &Connection = &state.connection;
+        let integer = |name| {
+            query::run(conn, &format!("PRAGMA {name}"), vec![], &state.work)?
+                .first()
+                .ok_or(BackendError::Integrity)?
+                .get::<i64>(0)
+        };
+        Ok((integer("mmap_size")?, integer("cache_size")?))
     }
     pub(crate) fn diagnostics(&self) -> Result<SqlWork, BackendError> {
         // Counters are read under the state lock alone: a held publication
