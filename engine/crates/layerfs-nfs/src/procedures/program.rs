@@ -277,6 +277,18 @@ fn handle(kernel: &Kernel, arguments: &mut Reader<'_>) -> Result<Result<u64, Sta
 /// an intermediate transfer-sized buffer. A window failure after earlier bytes
 /// were read answers a short read (`eof = false`) per RFC 1813.
 fn read_into_xdr(kernel: &Kernel, serial: u64, offset: u64, count: u32, out: &mut Writer) {
+    read_windows_into_xdr(offset, count, out, |at, want, buf| {
+        kernel.read_into(serial, at, want, buf)
+    });
+}
+pub(crate) fn read_windows_into_xdr<F>(
+    offset: u64,
+    count: u32,
+    out: &mut Writer,
+    mut read_window: F,
+) where
+    F: FnMut(u64, u32, &mut Vec<u8>) -> Result<bool, Status>,
+{
     let target = count.min(TRANSFER_WINDOW) as usize;
     let saved = out.len();
     out.reserve(target + 24);
@@ -300,7 +312,7 @@ fn read_into_xdr(kernel: &Kernel, serial: u64, offset: u64, count: u32, out: &mu
             return;
         };
         let before = out.len();
-        match kernel.read_into(serial, at, want, out.raw_mut()) {
+        match read_window(at, want, out.raw_mut()) {
             Ok(window_eof) => {
                 let got = out.len() - before;
                 if window_eof || got < want as usize || (out.len() - data_start) >= target {

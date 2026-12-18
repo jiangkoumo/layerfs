@@ -585,45 +585,45 @@ impl Session {
                 return Err(BackendError::Unknown);
             }
             self.check_identity()?;
-            let result = (|| {
-                let conn: &Connection = &state.connection;
-                query::run(
-                    conn,
-                    &format!("PRAGMA mmap_size={bytes}"),
-                    vec![],
-                    &state.work,
-                )?;
-                let cache_result = {
-                    #[cfg(feature = "store-fault")]
-                    {
-                        if crate::backend::fault::error(
-                            crate::backend::fault::FaultPoint::ReadMmapCacheError,
-                        ) {
-                            Err(BackendError::Unknown)
-                        } else {
-                            query::run(conn, "PRAGMA cache_size=-16384", vec![], &state.work)
-                        }
-                    }
-                    #[cfg(not(feature = "store-fault"))]
-                    {
+            let conn: &Connection = &state.connection;
+            if let Err(err) = query::run(
+                conn,
+                &format!("PRAGMA mmap_size={bytes}"),
+                vec![],
+                &state.work,
+            ) {
+                if err == BackendError::Unknown {
+                    state.quarantined = true;
+                }
+                return Err(err);
+            }
+            let cache_result = {
+                #[cfg(feature = "store-fault")]
+                {
+                    if crate::backend::fault::error(
+                        crate::backend::fault::FaultPoint::ReadMmapCacheError,
+                    ) {
+                        Err(BackendError::Unknown)
+                    } else if crate::backend::fault::error(
+                        crate::backend::fault::FaultPoint::ReadMmapCacheCapacityError,
+                    ) {
+                        Err(BackendError::Capacity)
+                    } else {
                         query::run(conn, "PRAGMA cache_size=-16384", vec![], &state.work)
                     }
-                };
-                if let Err(err) = cache_result {
-                    let _ = query::run(
-                        conn,
-                        &format!("PRAGMA mmap_size={}", self.profile.mmap_size),
-                        vec![],
-                        &state.work,
-                    );
-                    return Err(err);
                 }
-                Ok(())
-            })();
-            if result.as_ref().err() == Some(&BackendError::Unknown) {
+                #[cfg(not(feature = "store-fault"))]
+                {
+                    query::run(conn, "PRAGMA cache_size=-16384", vec![], &state.work)
+                }
+            };
+            if let Err(err) = cache_result {
+                // Any failure on the second PRAGMA leaves the connection
+                // half-configured; quarantine it so it can never be reused.
                 state.quarantined = true;
+                return Err(err);
             }
-            result
+            Ok(())
         })
     }
     pub(crate) fn mmap_and_cache(&self) -> Result<(i64, i64), BackendError> {

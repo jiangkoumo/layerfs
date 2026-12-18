@@ -915,23 +915,23 @@ fn a_native_command_parses_rc_store_dir_and_respects_project_npmrc_without_pnpm(
     let _ = fs::remove_dir_all(base);
 }
 
-#[test]
-fn a_native_command_reports_unreadable_host_pnpm_rc_without_writing_default_store() {
+fn assert_host_pnpm_rc_error(
+    name: &str,
+    expected_kind: io::ErrorKind,
+    prepare: impl FnOnce(&Path, &Path) -> Option<PathBuf>,
+) {
     let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let env_names = ["HOME", "XDG_CONFIG_HOME"];
-    let _saved = SavedEnv::capture(&env_names);
+    let _saved = SavedEnv::capture(&["HOME", "XDG_CONFIG_HOME"]);
     std::env::remove_var("XDG_CONFIG_HOME");
 
     let (root, daemon) = fixture();
     let base = root.parent().unwrap().to_owned();
     let user_home = base.join("home");
-    let rc_file = user_home.join("Library/Preferences/pnpm/rc");
-    fs::create_dir_all(rc_file.parent().unwrap()).unwrap();
-    fs::write(&rc_file, "store-dir=/from/host/store\n").unwrap();
-    fs::set_permissions(&rc_file, fs::Permissions::from_mode(0o000)).unwrap();
+    fs::create_dir_all(&user_home).unwrap();
     std::env::set_var("HOME", &user_home);
+    let restore_chmod = prepare(&base, &user_home);
 
-    let mut sandbox = started(&root, &daemon, "layerfs-rc-perm-1");
+    let mut sandbox = started(&root, &daemon, name);
     let scratch_home = format!("HOME={}", sandbox.tmp().display());
     let sandbox_pnpm_rc = sandbox.tmp().join("Library/Preferences/pnpm/rc");
     let request = ExecRequest {
@@ -948,65 +948,50 @@ fn a_native_command_reports_unreadable_host_pnpm_rc_without_writing_default_stor
     let failure = sandbox.run(&request, &mut out, &mut err).unwrap_err();
     assert!(!failure.attempted);
     assert!(
-        matches!(&failure.cause, RuntimeError::Io(e) if e.kind() == io::ErrorKind::PermissionDenied),
-        "expected PermissionDenied, got {:?}",
+        matches!(&failure.cause, RuntimeError::Io(e) if e.kind() == expected_kind),
+        "expected {expected_kind:?}, got {:?}",
         failure.cause
     );
     assert!(
         !sandbox_pnpm_rc.exists(),
-        "must not silently write default store when host rc is unreadable"
+        "must not silently write default store when host rc read fails"
     );
 
-    fs::set_permissions(&rc_file, fs::Permissions::from_mode(0o644)).unwrap();
+    if let Some(rc_file) = restore_chmod {
+        fs::set_permissions(&rc_file, fs::Permissions::from_mode(0o644)).unwrap();
+    }
     sandbox.stop(1).unwrap();
     sandbox.delete().unwrap();
     let _ = fs::remove_dir_all(base);
 }
 
 #[test]
-fn a_native_command_reports_non_utf8_host_pnpm_rc_without_writing_default_store() {
-    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let env_names = ["HOME", "XDG_CONFIG_HOME"];
-    let _saved = SavedEnv::capture(&env_names);
-
-    let (root, daemon) = fixture();
-    let base = root.parent().unwrap().to_owned();
-    let user_home = base.join("home");
-    let xdg = base.join("xdg");
-    let rc_file = xdg.join("pnpm/rc");
-    fs::create_dir_all(&user_home).unwrap();
-    fs::create_dir_all(rc_file.parent().unwrap()).unwrap();
-    fs::write(&rc_file, [0xff, 0xfe, 0x00, b'\n']).unwrap();
-    std::env::set_var("HOME", &user_home);
-    std::env::set_var("XDG_CONFIG_HOME", &xdg);
-
-    let mut sandbox = started(&root, &daemon, "layerfs-rc-utf8-1");
-    let scratch_home = format!("HOME={}", sandbox.tmp().display());
-    let sandbox_pnpm_rc = sandbox.tmp().join("Library/Preferences/pnpm/rc");
-    let request = ExecRequest {
-        identity: CommandIdentity {
-            uid: nix::unistd::Uid::effective().as_raw(),
-            gid: nix::unistd::Gid::effective().as_raw(),
+fn a_native_command_reports_unreadable_host_pnpm_rc_without_writing_default_store() {
+    assert_host_pnpm_rc_error(
+        "layerfs-rc-perm-1",
+        io::ErrorKind::PermissionDenied,
+        |_, home| {
+            let rc_file = home.join("Library/Preferences/pnpm/rc");
+            fs::create_dir_all(rc_file.parent().unwrap()).unwrap();
+            fs::write(&rc_file, "store-dir=/from/host/store\n").unwrap();
+            fs::set_permissions(&rc_file, fs::Permissions::from_mode(0o000)).unwrap();
+            Some(rc_file)
         },
-        arguments: vec!["/bin/sh".into(), "-c".into(), "true".into()],
-        environment: vec![scratch_home],
-        directory: sandbox.directory().display().to_string(),
-        stdin: None,
-    };
-    let (mut out, mut err) = (Vec::new(), Vec::new());
-    let failure = sandbox.run(&request, &mut out, &mut err).unwrap_err();
-    assert!(!failure.attempted);
-    assert!(
-        matches!(&failure.cause, RuntimeError::Io(e) if e.kind() == io::ErrorKind::InvalidData),
-        "expected InvalidData for invalid UTF-8 rc, got {:?}",
-        failure.cause
     );
-    assert!(
-        !sandbox_pnpm_rc.exists(),
-        "must not silently write default store when host rc is invalid UTF-8"
-    );
+}
 
-    sandbox.stop(1).unwrap();
-    sandbox.delete().unwrap();
-    let _ = fs::remove_dir_all(base);
+#[test]
+fn a_native_command_reports_non_utf8_host_pnpm_rc_without_writing_default_store() {
+    assert_host_pnpm_rc_error(
+        "layerfs-rc-utf8-1",
+        io::ErrorKind::InvalidData,
+        |base, _| {
+            let xdg = base.join("xdg");
+            let rc_file = xdg.join("pnpm/rc");
+            fs::create_dir_all(rc_file.parent().unwrap()).unwrap();
+            fs::write(&rc_file, [0xff, 0xfe, 0x00, b'\n']).unwrap();
+            std::env::set_var("XDG_CONFIG_HOME", &xdg);
+            None
+        },
+    );
 }

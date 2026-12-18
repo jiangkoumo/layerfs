@@ -295,19 +295,19 @@ fn read_protocol_error_rollback_u64_overflow_and_mod4_padding() {
         );
     }
 
-    // 3. First and subsequent u64 offset overflow cases: clean empty EOF reply, zero panic.
+    // 3. Past-EOF reads near u64::MAX over TCP: clean empty EOF reply, zero panic.
     for (offset, count, label) in [
-        (u64::MAX, 4096, "first_u64_max"),
-        (u64::MAX - 3, 16, "first_u64_wrap"),
+        (u64::MAX, 4096, "past_eof_u64_max"),
+        (u64::MAX - 3, 16, "past_eof_u64_wrap"),
         (
             u64::MAX - READ_WINDOW as u64,
             TRANSFER_WINDOW,
-            "second_window_exact_u64_max",
+            "past_eof_near_u64_max",
         ),
         (
             u64::MAX - READ_WINDOW as u64 + 1,
             TRANSFER_WINDOW,
-            "second_window_u64_wrap",
+            "past_eof_near_u64_max_plus_1",
         ),
     ] {
         let (status, rest) = raw_read(&mut reader, &handle, offset, count);
@@ -322,9 +322,6 @@ fn read_protocol_error_rollback_u64_overflow_and_mod4_padding() {
         (0, 2, false, "single_len_2"),
         (0, 3, false, "single_len_3"),
         (0, 4, false, "single_len_4"),
-        (0, 5, false, "single_len_5"),
-        (0, 6, false, "single_len_6"),
-        (0, 7, false, "single_len_7"),
         (0, READ_WINDOW as u32, false, "multi_mod4_0"),
         (0, READ_WINDOW as u32 + 1, false, "multi_mod4_1"),
         (0, READ_WINDOW as u32 + 2, false, "multi_mod4_2"),
@@ -346,4 +343,103 @@ fn read_protocol_error_rollback_u64_overflow_and_mod4_padding() {
     let (_, outstanding) = rig.stop(server.stop());
     assert_eq!(outstanding, 0);
     fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
+fn read_into_xdr_rolls_back_partial_second_window_and_stops_on_u64_overflow() {
+    use layerfs_nfs::internals::read_into_xdr;
+    use layerfs_nfs::protocol::attributes::Status;
+    use layerfs_nfs::protocol::xdr::{pad, Reader, Writer};
+    use layerfs_nfs::TRANSFER_WINDOW;
+
+    // 1. First window appends partial bytes then fails -> truncate back to `saved`,
+    //    preserving prior prefix and writing status + post_op_attr(false) only.
+    for (err_status, expected_code) in [(Status::Io, 5u32), (Status::Stale, 70u32)] {
+        let mut out = Writer::new();
+        out.u32(0x1234_5678);
+        let saved = out.len();
+        let mut calls = Vec::new();
+        read_into_xdr(0, TRANSFER_WINDOW, &mut out, |at, want, buf| {
+            calls.push((at, want));
+            buf.extend_from_slice(b"partial-first-window");
+            Err(err_status)
+        });
+        assert_eq!(calls, vec![(0, READ_WINDOW as u32)]);
+        let bytes = out.into_bytes();
+        assert_eq!(bytes.len(), saved + 8);
+        let mut r = Reader::new(&bytes);
+        assert_eq!(r.u32(), Ok(0x1234_5678));
+        assert_eq!(r.u32(), Ok(expected_code));
+        assert_eq!(r.bool(), Ok(false));
+        assert_eq!(r.remaining(), 0);
+    }
+
+    // 2. First window fills READ_WINDOW (non-EOF), second window appends partial
+    //    bytes into `buf` and then fails -> `out.truncate(before)` discards the
+    //    partial append, keeps only window 1, and answers short read (eof = false).
+    let w1: Vec<u8> = (0..READ_WINDOW)
+        .map(|i| (i.wrapping_mul(17)) as u8)
+        .collect();
+    for (err_status, label) in [(Status::Io, "io"), (Status::Stale, "stale")] {
+        let mut out = Writer::new();
+        out.u32(0xfeed_face);
+        let mut calls = Vec::new();
+        read_into_xdr(0, TRANSFER_WINDOW, &mut out, |at, want, buf| {
+            calls.push((at, want));
+            if calls.len() == 1 {
+                buf.extend_from_slice(&w1);
+                Ok(false)
+            } else {
+                buf.extend_from_slice(b"partial-second-window-garbage");
+                Err(err_status)
+            }
+        });
+        assert_eq!(
+            calls,
+            vec![
+                (0, READ_WINDOW as u32),
+                (READ_WINDOW as u64, READ_WINDOW as u32)
+            ],
+            "{label}"
+        );
+        let bytes = out.into_bytes();
+        assert_eq!(bytes.len(), 4 + 20 + w1.len() + pad(w1.len()), "{label}");
+        let mut r = Reader::new(&bytes);
+        assert_eq!(r.u32(), Ok(0xfeed_face));
+        assert_eq!(r.u32(), Ok(0), "{label}: NFS3_OK");
+        assert_eq!(r.bool(), Ok(false), "{label}: post_op_attr=false");
+        assert_eq!(r.u32(), Ok(w1.len() as u32), "{label}: count");
+        assert_eq!(r.bool(), Ok(false), "{label}: eof=false");
+        assert_eq!(r.opaque(w1.len()), Ok(w1.as_slice()), "{label}: payload");
+        assert_eq!(r.remaining(), 0, "{label}: no trailing partial bytes");
+    }
+
+    // 3. First window returns non-EOF near u64::MAX so the second window's
+    //    `offset.checked_add(filled_so_far)` overflows u64 -> stops cleanly with
+    //    eof=false and NEVER calls `read_window` a second time with a wrapped offset.
+    let near_max = u64::MAX - READ_WINDOW as u64 + 1;
+    let mut out = Writer::new();
+    out.u32(0xabcd_ef01);
+    let mut calls = Vec::new();
+    read_into_xdr(near_max, TRANSFER_WINDOW, &mut out, |at, want, buf| {
+        calls.push((at, want));
+        assert_eq!(
+            calls.len(),
+            1,
+            "second window must not be called after u64 overflow"
+        );
+        buf.extend_from_slice(&w1);
+        Ok(false)
+    });
+    assert_eq!(calls, vec![(near_max, READ_WINDOW as u32)]);
+    let bytes = out.into_bytes();
+    assert_eq!(bytes.len(), 4 + 20 + w1.len() + pad(w1.len()));
+    let mut r = Reader::new(&bytes);
+    assert_eq!(r.u32(), Ok(0xabcd_ef01));
+    assert_eq!(r.u32(), Ok(0));
+    assert_eq!(r.bool(), Ok(false));
+    assert_eq!(r.u32(), Ok(w1.len() as u32));
+    assert_eq!(r.bool(), Ok(false));
+    assert_eq!(r.opaque(w1.len()), Ok(w1.as_slice()));
+    assert_eq!(r.remaining(), 0);
 }

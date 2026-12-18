@@ -370,43 +370,65 @@ fn sqlite_enable_read_mmap_second_pragma_failure_isolates_handle() {
     save.accept(object.clone()).unwrap();
     save.finish().unwrap();
 
-    let reader = SqliteHandles::open_read_only(
-        PersistenceConfig::sqlite(&path).with_sqlite_profile(SqlitePersistenceProfile::Normal),
-        b"checkpointer-fault",
-        [51; 32],
-    )
-    .expect("open read-only Store handle");
-    assert_eq!(
-        layerfs_persistence::internals::sqlite_mmap_and_cache(&reader).unwrap(),
-        (0, -2048)
-    );
+    for (point, expect_uncertain) in [
+        (FaultPoint::ReadMmapCacheError, true),
+        (FaultPoint::ReadMmapCacheCapacityError, false),
+    ] {
+        let reader = SqliteHandles::open_read_only(
+            PersistenceConfig::sqlite(&path).with_sqlite_profile(SqlitePersistenceProfile::Normal),
+            b"checkpointer-fault",
+            [51; 32],
+        )
+        .expect("open read-only Store handle");
+        assert_eq!(
+            layerfs_persistence::internals::sqlite_mmap_and_cache(&reader).unwrap(),
+            (0, -2048)
+        );
 
-    {
-        let _guard = arm_error(FaultPoint::ReadMmapCacheError);
+        {
+            let _guard = arm_error(point);
+            let err = reader
+                .enable_read_mmap(2_147_418_112)
+                .expect_err("second PRAGMA failure must fail enable_read_mmap");
+            if expect_uncertain {
+                assert!(
+                    matches!(err, layerfs_storage::port::PersistenceError::Uncertain),
+                    "{point:?}: expected Uncertain, got {err:?}"
+                );
+            } else {
+                assert!(
+                    matches!(
+                        &err,
+                        layerfs_storage::port::PersistenceError::Refused { status } if status == "Capacity"
+                    ),
+                    "{point:?}: expected Refused(Capacity), got {err:?}"
+                );
+            }
+        }
+
+        // Whether Unknown or non-Unknown (Capacity), the failed handle is
+        // quarantined/isolated immediately and cannot be reused half-configured.
+        assert!(
+            matches!(
+                reader.enable_read_mmap(2_147_418_112),
+                Err(layerfs_storage::port::PersistenceError::Uncertain)
+            ),
+            "{point:?}: second call on failed handle must refuse Uncertain"
+        );
         assert!(matches!(
-            reader.enable_read_mmap(2_147_418_112),
-            Err(layerfs_storage::port::PersistenceError::Uncertain)
+            layerfs_persistence::internals::sqlite_mmap_and_cache(&reader),
+            Err(layerfs_persistence::internals::BackendError::Unknown)
+        ));
+        use layerfs_storage::port::{PackPersistence, PersistenceError};
+        assert!(matches!(
+            reader.storage.locate(&[object.id()], &mut Vec::new()),
+            Err(PersistenceError::Uncertain)
+        ));
+        assert!(matches!(
+            Storage::new(reader.storage.clone()),
+            Err(layerfs_storage::StorageError::UnknownOutcome { .. })
         ));
     }
-
-    // The failed handle is quarantined/isolated and cannot be reused half-configured.
-    assert!(matches!(
-        reader.enable_read_mmap(2_147_418_112),
-        Err(layerfs_storage::port::PersistenceError::Uncertain)
-    ));
-    assert!(matches!(
-        layerfs_persistence::internals::sqlite_mmap_and_cache(&reader),
-        Err(layerfs_persistence::internals::BackendError::Unknown)
-    ));
-    use layerfs_storage::port::{PackPersistence, PersistenceError};
-    assert!(matches!(
-        reader.storage.locate(&[object.id()], &mut Vec::new()),
-        Err(PersistenceError::Uncertain)
-    ));
-    assert!(matches!(
-        Storage::new(reader.storage.clone()),
-        Err(layerfs_storage::StorageError::UnknownOutcome { .. })
-    ));
 
     // A fresh read-only handle opens clean and configures both PRAGMAs normally.
     let clean = SqliteHandles::open_read_only(
