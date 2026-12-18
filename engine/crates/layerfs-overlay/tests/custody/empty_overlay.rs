@@ -421,3 +421,35 @@ fn unbounded_overlay_uses_16k_pages_explicit_quota_uses_4k_and_templates_accept_
     assert_eq!(copy_unbounded_from_4k.profile().page_size, 4096);
     copy_unbounded_from_4k.close_database().unwrap();
 }
+
+#[test]
+fn dynamic_cache_resize_and_release_do_not_mark_overlay_written() {
+    let dir = crate::support::fixture::Temp::new();
+    let config = ProfileConfig {
+        pager_kib: 4096,
+        ..ProfileConfig::default()
+    };
+    let db = Overlay::create(&dir.0.join("overlay.sqlite"), config).unwrap();
+    assert_eq!(db.pager_kib(), 4096);
+    assert_eq!(db.query_cache_size().unwrap(), -4096);
+    assert!(!db.overlay_write_seen());
+
+    db.set_pager_kib(65536).unwrap();
+    assert_eq!(db.pager_kib(), 65536);
+    assert_eq!(db.query_cache_size().unwrap(), -65536);
+    assert!(!db.overlay_write_seen());
+
+    db.set_pager_kib(512).unwrap();
+    assert_eq!(db.pager_kib(), 512);
+    assert_eq!(db.query_cache_size().unwrap(), -512);
+    assert!(!db.overlay_write_seen());
+
+    db.set_pager_kib(0).unwrap();
+    assert_eq!(db.pager_kib(), 1);
+    assert_eq!(db.query_cache_size().unwrap(), -1);
+    assert!(!db.overlay_write_seen());
+
+    db.release_cache_memory().unwrap();
+    assert_eq!(db.pager_kib(), 1);
+    assert!(!db.overlay_write_seen());
+}
