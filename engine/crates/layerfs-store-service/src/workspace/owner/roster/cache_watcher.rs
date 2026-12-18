@@ -316,7 +316,7 @@ impl CacheWatcher {
         &self,
         namespace: i64,
         shared: Arc<Shared>,
-    ) -> (u32, MutexGuard<'_, ()>) {
+    ) -> Option<(u32, MutexGuard<'_, ()>)> {
         let guard = self
             .rebalance_lock
             .lock()
@@ -331,13 +331,18 @@ impl CacheWatcher {
         let now = self.coordinator.now_ms();
         let _ = plan_and_apply(&self.coordinator, &self.mounts, memory, now, false);
         let reserved = shared.cache.applied_kib.load(Ordering::Relaxed);
-        let reserved = if reserved == 0 {
-            shared.cache.applied_kib.store(1, Ordering::Relaxed);
-            1
-        } else {
-            reserved
-        };
-        (reserved, guard)
+        if reserved == 0 {
+            shared.cache.finish_open();
+            self.mounts
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&namespace);
+            let memory = self.coordinator.sample_memory();
+            let now = self.coordinator.now_ms();
+            let _ = plan_and_apply(&self.coordinator, &self.mounts, memory, now, false);
+            return None;
+        }
+        Some((reserved, guard))
     }
 
     pub(crate) fn unregister(&self, namespace: i64) {
@@ -564,8 +569,8 @@ fn apply_plan(
                 }
             }
             shared.cache.pending_release.store(false, Ordering::Release);
-        } else if release_all {
-            shared.cache.pending_release.store(true, Ordering::Release);
+        } else if release_all && !shared.cache.pending_release.swap(true, Ordering::AcqRel) {
+            let _ = coord.monitor.wake();
         }
     }
     let budget = u64::from(plan.regime.total_budget_kib);

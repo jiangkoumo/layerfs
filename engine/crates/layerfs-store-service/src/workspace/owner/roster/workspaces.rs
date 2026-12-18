@@ -212,7 +212,12 @@ impl Workspaces {
             .unwrap_or_else(|| Path::new("."))
             .join(format!("{namespace}.sqlite"));
         let shared = Arc::new(Shared::new(namespace, self.reclaimer.clone()));
-        let (pager_kib, open_guard) = self.cache.begin_open(namespace, shared.clone());
+        let Some((pager_kib, open_guard)) = self.cache.begin_open(namespace, shared.clone()) else {
+            let mut state = self.state.lock().map_err(|_| OwnerError::Stopped)?;
+            let _ = state.slots.remove(&namespace);
+            drop(state);
+            return Err(OwnerError::AdmissionFull);
+        };
         let profile = ProfileConfig {
             pager_kib,
             ..self.profile
