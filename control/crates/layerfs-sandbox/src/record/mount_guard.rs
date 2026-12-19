@@ -2,10 +2,17 @@
 //! written under a short Sandbox guard so concurrent mounts serialize on
 //! name uniqueness and capacity without holding `serve.lock` across
 //! daemon bind or kernel mount. Dead-owner placeholders are reaped by
-//! the next mount or non-forced remove.
+//! the next mount or non-forced remove; one already admitted also
+//! locates and releases the Workspace it reserved in the daemon.
 
+use crate::internal::workspace;
+use crate::route::daemon::refusal;
+use crate::route::machine::Host;
+use crate::OperationCause;
+use layerfs_history::WorkspaceId;
 use layerfs_home::disk::{private_dir, read_record, write_entity};
 use layerfs_home::record::process::{identity, recorded_alive};
+use layerfs_protocol::daemon::ControlCode;
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -36,6 +43,15 @@ pub struct MountingRecord {
     pub created: i64,
 }
 
+fn owner_value() -> SdkValue {
+    SdkValue::Map(
+        identity()
+            .into_iter()
+            .map(|(k, v)| (k.to_owned(), v))
+            .collect(),
+    )
+}
+
 impl MountingRecord {
     /// New placeholder owned by this process for an in-flight mount.
     pub fn new(
@@ -56,12 +72,7 @@ impl MountingRecord {
             project,
             branch,
             admitted: false,
-            owner: SdkValue::Map(
-                identity()
-                    .into_iter()
-                    .map(|(k, v)| (k.to_owned(), v))
-                    .collect(),
-            ),
+            owner: owner_value(),
             created,
         }
     }
@@ -162,17 +173,16 @@ pub fn write_new(directory: &Path, record: &MountingRecord) -> Result<Guard> {
     Ok(Guard { path: Some(file) })
 }
 
-/// Reads `<directory>/workspace/*.mounting`, deleting any placeholder whose owner
-/// process has died, and returns the surviving live placeholders.
-pub fn reap_and_list(directory: &Path) -> Result<Vec<MountingRecord>> {
+/// Reads decodable `<directory>/workspace/*.mounting` entries.
+fn entries(directory: &Path) -> Result<Vec<(PathBuf, MountingRecord)>> {
     let folder = directory.join("workspace");
-    let entries = match std::fs::read_dir(&folder) {
+    let dir = match std::fs::read_dir(&folder) {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(error) => return Err(layerfs_home::reply::outcome::failed(error)),
     };
-    let mut live = Vec::new();
-    for entry in entries {
+    let mut found = Vec::new();
+    for entry in dir {
         let Ok(entry) = entry else { continue };
         let entry_path = entry.path();
         if entry_path.extension().and_then(|s| s.to_str()) != Some(EXTENSION) {
@@ -184,11 +194,149 @@ pub fn reap_and_list(directory: &Path) -> Result<Vec<MountingRecord>> {
         let Some(record) = MountingRecord::decode(&value) else {
             continue;
         };
-        if record.owner_alive() {
-            live.push(record);
+        found.push((entry_path, record));
+    }
+    Ok(found)
+}
+
+/// Deletes dead-owner placeholders that never passed admission, and returns
+/// the live placeholders together with dead admitted ones. Dead admitted
+/// placeholders stay on disk until [`reap_dead`] releases their daemon entry.
+pub fn reap_and_list(directory: &Path) -> Result<Vec<MountingRecord>> {
+    let mut listed = Vec::new();
+    for (entry_path, record) in entries(directory)? {
+        if record.owner_alive() || record.admitted {
+            listed.push(record);
         } else {
             let _ = std::fs::remove_file(&entry_path);
         }
     }
-    Ok(live)
+    Ok(listed)
+}
+
+struct Claim {
+    path: PathBuf,
+    original: MountingRecord,
+}
+
+/// Claims dead admitted placeholders matching `store` (all when `None`) under
+/// the caller's directory guard by giving them this live process as owner.
+fn claim_dead(directory: &Path, store: Option<&str>) -> Result<Vec<Claim>> {
+    let mut claims: Vec<Claim> = Vec::new();
+    for (entry_path, record) in entries(directory)? {
+        if record.owner_alive() {
+            continue;
+        }
+        if !record.admitted {
+            let _ = std::fs::remove_file(&entry_path);
+            continue;
+        }
+        if store.is_some_and(|wanted| wanted != record.store) {
+            continue;
+        }
+        let mut claimed = record.clone();
+        claimed.owner = owner_value();
+        if let Err(error) = write_entity(&entry_path, &claimed.encode()) {
+            for previous in &claims {
+                let _ = write_entity(&previous.path, &previous.original.encode());
+            }
+            return Err(error);
+        }
+        claims.push(Claim {
+            path: entry_path,
+            original: record,
+        });
+    }
+    Ok(claims)
+}
+
+/// Locates the Workspace a dead admitted placeholder reserved by its id and
+/// releases it in the placeholder's Store daemon, without starting one.
+fn release_daemon(host: &Host, record: &MountingRecord) -> Result<()> {
+    let Some(bytes) = layerfs_protocol::sdk::unhex(&record.id) else {
+        return Ok(());
+    };
+    let Ok(id) = WorkspaceId::from_slice(&bytes) else {
+        return Ok(());
+    };
+    let mut target = host.clone();
+    target.store = record.store.clone();
+    target.project = record.project.clone();
+    let state = match crate::lifecycle::registry::daemon_live(&target, &record.store) {
+        Ok(state) => state,
+        Err(refusal)
+            if refusal.code == "NotMounted"
+                || refusal.code == "NoSuchSandbox"
+                || refusal.detail.get_bool("containerGone") =>
+        {
+            return Ok(())
+        }
+        Err(refusal) => return Err(refusal),
+    };
+    let mut control = state.controls.lend()?;
+    let mut api = workspace(&mut control);
+    let status = match api.locate(id) {
+        Ok(status) => status,
+        Err(failure) => {
+            return match &failure.cause {
+                OperationCause::Remote(refused) if refused.code == ControlCode::Missing => Ok(()),
+                OperationCause::Exchange(_) => Ok(()),
+                _ => Err(refusal::failure(failure)),
+            }
+        }
+    };
+    match api.unmount(status.token, false) {
+        Ok(_) => Ok(()),
+        Err(failure) => match &failure.cause {
+            OperationCause::Remote(refused) if refused.code == ControlCode::Missing => Ok(()),
+            _ => Err(refusal::failure(failure)),
+        },
+    }
+}
+
+/// Reaps dead placeholders under short directory guards, claiming each dead
+/// admitted one for `store` (all Stores when `None`), releasing its daemon
+/// Workspace outside the guard, then removing or restoring it.
+pub fn reap_dead(host: &Host, directory: &Path, store: Option<&str>) -> Result<()> {
+    loop {
+        let claims = {
+            let _guard = layerfs_store::data::project::record::discovery::guard(directory)?;
+            let claims = claim_dead(directory, store)?;
+            if claims.is_empty() {
+                return Ok(());
+            }
+            claims
+        };
+        let results: Vec<_> = (claims.iter())
+            .map(|claim| release_daemon(host, &claim.original))
+            .collect();
+        let _guard = layerfs_store::data::project::record::discovery::guard(directory)?;
+        let mut first = None;
+        for (claim, result) in claims.into_iter().zip(results) {
+            match result {
+                Ok(()) => match std::fs::remove_file(&claim.path) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => {
+                        let restored = write_entity(&claim.path, &claim.original.encode());
+                        if first.is_none() {
+                            first =
+                                Some(restored.err().unwrap_or_else(|| {
+                                    layerfs_home::reply::outcome::failed(error)
+                                }));
+                        }
+                    }
+                },
+                Err(refusal) => {
+                    let restored = write_entity(&claim.path, &claim.original.encode());
+                    if first.is_none() {
+                        first = Some(restored.err().unwrap_or(refusal));
+                    }
+                }
+            }
+        }
+        if let Some(refusal) = first {
+            return Err(refusal);
+        }
+    }
 }

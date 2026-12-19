@@ -423,6 +423,9 @@ pub fn close(host: &Host, force: bool, held: &[String], drain: &dyn WorkspaceDra
             _ => gone,
         });
     }
+    if !force {
+        crate::record::mount_guard::reap_dead(host, &directory, None)?;
+    }
     let guard = layerfs_store::data::project::record::discovery::guard(&directory)?;
     // Validate the environment and every daemon record against this deployment's
     // run root before cancelling commands, draining mounts, or stopping anything.

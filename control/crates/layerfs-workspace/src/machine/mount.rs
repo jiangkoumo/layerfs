@@ -12,7 +12,7 @@ use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use layerfs_sandbox::internal::workspace;
 use layerfs_sandbox::lifecycle::registry::Mount;
 use layerfs_sandbox::lifecycle::serve::WORKSPACES;
-use layerfs_sandbox::record::mount_guard::{reap_and_list, write_new, MountingRecord};
+use layerfs_sandbox::record::mount_guard::{reap_and_list, reap_dead, write_new, MountingRecord};
 use layerfs_sandbox::record::WorkspaceRecord;
 use layerfs_sandbox::route::daemon::refusal;
 use layerfs_sandbox::route::machine::Host;
@@ -132,6 +132,7 @@ pub fn mount(
     };
     let id = WorkspaceId::from_authority(random()?).map_err(failed)?;
     let id_hex = layerfs_protocol::sdk::hex(id.as_slice());
+    reap_dead(host, &directory, Some(&host.store))?;
     let (saved, mut mounting, mount_hold) = {
         let _guard = layerfs_store::data::project::record::discovery::guard(&directory)?;
         // Under a short guard: reap dead-owner placeholders, check Sandbox state
@@ -164,6 +165,7 @@ pub fn mount(
             _ => refusal,
         }
     })?;
+    reap_dead(host, &directory, Some(&host.store))?;
     {
         let _guard = layerfs_store::data::project::record::discovery::guard(&directory)?;
         // Re-check capacity against both finalized records and already-admitted mounts,
