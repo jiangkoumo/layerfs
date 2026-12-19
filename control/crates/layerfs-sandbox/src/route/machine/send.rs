@@ -549,7 +549,9 @@ fn host_op(
                 None => (None, None),
                 Some(target) => {
                     let lease = layerfs_store::admin::open::lease::hold(&home, &target.store)?;
-                    match target.store_ref.kind() == StoreKind::Postgresql {
+                    match target.store_ref.kind() == StoreKind::Postgresql
+                        || !opens_store(op, &call)
+                    {
                         true => (Some(lease), None),
                         false => {
                             let held = layerfs_store::admin::open::cache::hold(
@@ -818,7 +820,7 @@ pub fn in_worker(
             )?;
         }
     }
-    let held = pg || !named;
+    let skip_open = pg || !named || !opens_store(op, &call);
     let host = Host {
         reach_hint,
         others: selections,
@@ -832,16 +834,18 @@ pub fn in_worker(
         )?
     };
     layerfs_home::log::trace::step("host_args");
-    // a PostgreSQL Store opens no Store service here (#65); its reads run
-    // on the held read session
-    let opened = match held {
+    // A PostgreSQL Store opens no Store service here (#65); Mount/Exec/Unmount and
+    // unguarded Commit open no SQLite Store either (the daemon opens it).
+    let opened = match skip_open {
         true => None,
         false => opened_for(
             op,
             layerfs_store::admin::open::cache::hold(&host.open_args(), None),
         )?,
     };
-    layerfs_home::log::trace::step("store_open");
+    if !skip_open {
+        layerfs_home::log::trace::step("store_open");
+    }
     if op == Op::Status {
         return runner(host, call);
     }
@@ -942,6 +946,30 @@ pub fn opened_for(op: Op, held: Result<PathBuf>) -> Result<Option<PathBuf>> {
             Ok(None)
         }
         Err(refusal) => Err(refusal),
+    }
+}
+
+/// Whether the Sandbox host process / worker opens the SQLite Store before running `op`.
+/// Only `workspace.status`, `sandbox.close`, and `workspace.commit --expected` touch
+/// `StoreService` in the caller; `Mount`, `Exec`, `ExecCancel`, `Unmount`, and ordinary
+/// `Commit` talk only to the daemon or records.
+fn opens_store(op: Op, call: &Call) -> bool {
+    match op {
+        Op::Status | Op::SandboxClose => true,
+        Op::Commit => matches!(
+            call,
+            Call::Commit {
+                expected: Some(_),
+                ..
+            }
+        ),
+        Op::SandboxCreate
+        | Op::ListWorkspaces
+        | Op::Capacity
+        | Op::Mount
+        | Op::Exec
+        | Op::ExecCancel
+        | Op::Unmount => false,
     }
 }
 
