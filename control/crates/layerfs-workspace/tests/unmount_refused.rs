@@ -569,6 +569,7 @@ fn serve_mount_daemon(stream: TcpStream, control: Arc<MountControl>) {
                     receipt,
                 }))
             }
+            Request::Locate(_) => Reply::Refused(refused_with(ControlCode::Missing, "admission")),
             Request::EndSession => Reply::SessionEnded,
             _ => break,
         };

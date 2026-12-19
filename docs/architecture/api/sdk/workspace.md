@@ -294,11 +294,18 @@ The caller reads no Store: it sends the project and Branch names and the
 daemon finds the Branch as it binds. During daemon bind and kernel mount no
 `serve.lock` turn is held; a short placeholder `workspace/<id>.mounting`
 reserves the name and slot until the finalized `workspace/<id>.json` replaces
-it under the short end-of-mount turn. A dead owner's placeholder that passed
-admission is claimed under a short guard and its Workspace id is located and
-released in its Store's daemon outside the guard, so the daemon entry and its
-capacity slot go before the placeholder does; a dead placeholder that never
-passed admission has no daemon entry and is removed outright
+it under the short end-of-mount turn. Once a valid `workspace/<id>.json` (or
+its post-mount `workspace/<id>.unmount`) exists, that record is authoritative
+and any leftover `workspace/<id>.mounting` is removed without touching the
+daemon; a corrupted or unreadable final record fails closed without unmounting
+or dropping the placeholder. Before finalization, a dead owner's placeholder
+that passed admission is claimed under a short guard and its Workspace id is
+located and released in its Store's daemon outside the guard, removing the
+placeholder only on positive proof that no daemon entry remains (a confirmed
+absent daemon, a correlated `Missing` refusal, or a completed discard unmount)
+and restoring the dead-owner placeholder on any unknown exchange or refusal so
+the Workspace id is never lost; a dead placeholder that never passed admission
+has no daemon entry and is removed outright
 ([`machine/mount.rs`](../../../../control/crates/layerfs-workspace/src/machine/mount.rs),
 [`machine/serve.rs`](../../../../control/crates/layerfs-workspace/src/machine/serve.rs)).
 After an uncertain mount, `workspace list` or `sandbox get` shows what is

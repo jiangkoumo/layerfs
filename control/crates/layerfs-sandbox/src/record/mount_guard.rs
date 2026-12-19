@@ -1,17 +1,19 @@
 //! In-flight mount placeholder records (`workspace/<id>.mounting`):
 //! written under a short Sandbox guard so concurrent mounts serialize on
 //! name uniqueness and capacity without holding `serve.lock` across
-//! daemon bind or kernel mount. Dead-owner placeholders are reaped by
-//! the next mount or non-forced remove; one already admitted also
-//! locates and releases the Workspace it reserved in the daemon.
+//! daemon bind or kernel mount. Finalized `workspace/<id>.json` (and its
+//! post-mount `.unmount` record) is authoritative once written; only
+//! pre-finalization dead admitted placeholders release their daemon entry.
 
 use crate::internal::workspace;
+use crate::record::WorkspaceRecord;
 use crate::route::daemon::refusal;
 use crate::route::machine::Host;
 use crate::OperationCause;
 use layerfs_history::WorkspaceId;
 use layerfs_home::disk::{private_dir, read_record, write_entity};
 use layerfs_home::record::process::{identity, recorded_alive};
+use layerfs_home::reply::outcome::{failed, refused};
 use layerfs_protocol::daemon::ControlCode;
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use std::path::{Path, PathBuf};
@@ -199,16 +201,121 @@ fn entries(directory: &Path) -> Result<Vec<(PathBuf, MountingRecord)>> {
     Ok(found)
 }
 
-/// Deletes dead-owner placeholders that never passed admission, and returns
-/// the live placeholders together with dead admitted ones. Dead admitted
-/// placeholders stay on disk until [`reap_dead`] releases their daemon entry.
+enum Finalization {
+    PreFinal,
+    Finalized,
+    Corrupted(SdkRefusal),
+}
+
+fn safe_id(id: &str) -> bool {
+    !id.is_empty()
+        && id != "."
+        && id != ".."
+        && !id.contains('/')
+        && !id.contains('\\')
+        && !id.contains('\0')
+}
+
+/// Checks whether `record.id` has crossed mount finalization into a recorded
+/// Workspace (`workspace/<id>.json`) or its unmount guard (`workspace/<id>.unmount`).
+fn finalization(directory: &Path, record: &MountingRecord) -> Finalization {
+    if !safe_id(&record.id) {
+        return Finalization::PreFinal;
+    }
+    let folder = directory.join("workspace");
+    let json_path = folder.join(format!("{}.json", record.id));
+    match std::fs::symlink_metadata(&json_path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Finalization::Corrupted(failed(format!(
+                "workspace record {} could not be read: {error}",
+                json_path.display()
+            )));
+        }
+        Ok(meta) if !meta.file_type().is_file() => {
+            return Finalization::Corrupted(refused(
+                "Failed",
+                format!(
+                    "workspace record {} is not a regular file",
+                    json_path.display()
+                ),
+            ));
+        }
+        Ok(_) => {
+            return match WorkspaceRecord::read(&json_path) {
+                Ok(Some(ws))
+                    if ws.id() == Some(record.id.as_str())
+                        && ws.store().is_some()
+                        && ws.path().is_some() =>
+                {
+                    Finalization::Finalized
+                }
+                Ok(None) => check_unmount_record(&folder, &record.id),
+                Ok(Some(_)) => Finalization::Corrupted(refused(
+                    "Failed",
+                    format!("workspace record {} is malformed", json_path.display()),
+                )),
+                Err(error) => Finalization::Corrupted(error),
+            };
+        }
+    }
+    check_unmount_record(&folder, &record.id)
+}
+
+fn check_unmount_record(folder: &Path, id: &str) -> Finalization {
+    let unmount_path = folder.join(format!("{id}.unmount"));
+    match std::fs::symlink_metadata(&unmount_path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Finalization::PreFinal,
+        Err(error) => Finalization::Corrupted(failed(format!(
+            "unmount record {} could not be read: {error}",
+            unmount_path.display()
+        ))),
+        Ok(meta) if !meta.file_type().is_file() => Finalization::Corrupted(refused(
+            "Failed",
+            format!(
+                "unmount record {} is not a regular file",
+                unmount_path.display()
+            ),
+        )),
+        Ok(_) => match read_record(&unmount_path) {
+            Ok(Some(value))
+                if matches!(
+                    value.get_text("state"),
+                    Some("Unmounting" | "Unmounted" | "Retained")
+                ) =>
+            {
+                Finalization::Finalized
+            }
+            Ok(None) => Finalization::PreFinal,
+            Ok(Some(_)) => Finalization::Corrupted(refused(
+                "Failed",
+                format!("unmount record {} is malformed", unmount_path.display()),
+            )),
+            Err(error) => Finalization::Corrupted(error),
+        },
+    }
+}
+
+/// Removes superseded placeholders for finalized Workspaces and dead
+/// non-admitted placeholders; returns live, corrupted-boundary, and dead
+/// pre-final admitted placeholders without dropping their Workspace id.
 pub fn reap_and_list(directory: &Path) -> Result<Vec<MountingRecord>> {
     let mut listed = Vec::new();
     for (entry_path, record) in entries(directory)? {
-        if record.owner_alive() || record.admitted {
-            listed.push(record);
-        } else {
-            let _ = std::fs::remove_file(&entry_path);
+        match finalization(directory, &record) {
+            Finalization::Finalized => {
+                let _ = std::fs::remove_file(&entry_path);
+            }
+            Finalization::Corrupted(_) => {
+                listed.push(record);
+            }
+            Finalization::PreFinal => {
+                if record.owner_alive() || record.admitted {
+                    listed.push(record);
+                } else {
+                    let _ = std::fs::remove_file(&entry_path);
+                }
+            }
         }
     }
     Ok(listed)
@@ -219,11 +326,33 @@ struct Claim {
     original: MountingRecord,
 }
 
-/// Claims dead admitted placeholders matching `store` (all when `None`) under
-/// the caller's directory guard by giving them this live process as owner.
+fn rollback_claims(claims: &[Claim]) {
+    for previous in claims {
+        let _ = write_entity(&previous.path, &previous.original.encode());
+    }
+}
+
+/// Claims dead pre-final admitted placeholders matching `store` (all when `None`)
+/// under the caller's directory guard by giving them this live process as owner.
+/// Placeholders superseded by a valid final record are removed without daemon
+/// calls; a corrupted final record fails closed for matching Stores.
 fn claim_dead(directory: &Path, store: Option<&str>) -> Result<Vec<Claim>> {
     let mut claims: Vec<Claim> = Vec::new();
     for (entry_path, record) in entries(directory)? {
+        match finalization(directory, &record) {
+            Finalization::Finalized => {
+                let _ = std::fs::remove_file(&entry_path);
+                continue;
+            }
+            Finalization::Corrupted(error) => {
+                if store.is_some_and(|wanted| wanted != record.store) {
+                    continue;
+                }
+                rollback_claims(&claims);
+                return Err(error);
+            }
+            Finalization::PreFinal => {}
+        }
         if record.owner_alive() {
             continue;
         }
@@ -237,9 +366,7 @@ fn claim_dead(directory: &Path, store: Option<&str>) -> Result<Vec<Claim>> {
         let mut claimed = record.clone();
         claimed.owner = owner_value();
         if let Err(error) = write_entity(&entry_path, &claimed.encode()) {
-            for previous in &claims {
-                let _ = write_entity(&previous.path, &previous.original.encode());
-            }
+            rollback_claims(&claims);
             return Err(error);
         }
         claims.push(Claim {
@@ -250,8 +377,27 @@ fn claim_dead(directory: &Path, store: Option<&str>) -> Result<Vec<Claim>> {
     Ok(claims)
 }
 
-/// Locates the Workspace a dead admitted placeholder reserved by its id and
-/// releases it in the placeholder's Store daemon, without starting one.
+fn entry_missing_on_locate(failure: &crate::OperationFailure) -> bool {
+    matches!(
+        &failure.cause,
+        OperationCause::Remote(refused) if refused.code == ControlCode::Missing
+    )
+}
+
+fn entry_missing_on_unmount(failure: &crate::OperationFailure) -> bool {
+    matches!(
+        &failure.cause,
+        OperationCause::Remote(refused)
+            if refused.code == ControlCode::Missing
+                && (refused.phase == "admission" || refused.phase.is_empty())
+    )
+}
+
+/// Locates the Workspace a dead pre-final admitted placeholder reserved by its
+/// id and releases it in the placeholder's Store daemon, without starting one.
+/// Only positive proof of absence (unparseable id, confirmed-gone daemon, or
+/// correlated Remote Missing) returns `Ok(())`; any unknown exchange or refusal
+/// returns `Err` so the caller preserves the placeholder and Workspace id.
 fn release_daemon(host: &Host, record: &MountingRecord) -> Result<()> {
     let Some(bytes) = layerfs_protocol::sdk::unhex(&record.id) else {
         return Ok(());
@@ -277,20 +423,13 @@ fn release_daemon(host: &Host, record: &MountingRecord) -> Result<()> {
     let mut api = workspace(&mut control);
     let status = match api.locate(id) {
         Ok(status) => status,
-        Err(failure) => {
-            return match &failure.cause {
-                OperationCause::Remote(refused) if refused.code == ControlCode::Missing => Ok(()),
-                OperationCause::Exchange(_) => Ok(()),
-                _ => Err(refusal::failure(failure)),
-            }
-        }
+        Err(failure) if entry_missing_on_locate(&failure) => return Ok(()),
+        Err(failure) => return Err(refusal::failure(failure)),
     };
     match api.unmount(status.token, false) {
         Ok(_) => Ok(()),
-        Err(failure) => match &failure.cause {
-            OperationCause::Remote(refused) if refused.code == ControlCode::Missing => Ok(()),
-            _ => Err(refusal::failure(failure)),
-        },
+        Err(failure) if entry_missing_on_unmount(&failure) => Ok(()),
+        Err(failure) => Err(refusal::failure(failure)),
     }
 }
 
