@@ -594,10 +594,15 @@ impl Kernel {
             if !names::silly(new_name) {
                 return Err(Status::Access);
             }
-            let mut table = self.table();
-            table.remove_silly(&(from, name.to_vec()));
-            table.insert_silly((to, new_name.to_vec()), serial);
-            drop(table);
+            let replaced = {
+                let mut table = self.table();
+                table.remove_silly(&(from, name.to_vec()));
+                let replaced = table.insert_silly((to, new_name.to_vec()), serial);
+                replaced.filter(|old| !table.pinned(*old))
+            };
+            if let Some(old) = replaced {
+                self.unlinked(old);
+            }
             // No engine change either: the directories answer what they did.
             let wcc = self.directory_wcc(from);
             let destination = if to == from {

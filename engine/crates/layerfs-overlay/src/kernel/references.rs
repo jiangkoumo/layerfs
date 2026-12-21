@@ -67,6 +67,18 @@ impl Overlay {
             self.forget_kernel_names(key.1);
             self.file_ref(integer(key.1)?, ReferenceKind::Lookup, false)?;
         }
+        {
+            let mut state = self.open.borrow_mut();
+            let files: Vec<_> = state
+                .kernel_files
+                .rows
+                .range((revoked.owner, 0)..=(revoked.owner, u64::MAX))
+                .map(|(&key, _)| key)
+                .collect();
+            for key in files {
+                state.kernel_files.remove(key);
+            }
+        }
         if self.open.borrow().naming.rows.get(&()) == Some(&revoked.owner) {
             let mut state = self.open.borrow_mut();
             let writers: Vec<_> = state

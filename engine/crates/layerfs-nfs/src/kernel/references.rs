@@ -308,6 +308,11 @@ impl Kernel {
                 .and_then(|file| table.retire_file(serial, file));
             (file, directories, table.lookups.remove(&serial))
         };
+        // Forget the lookup before closing the descriptor so a racing
+        // Held::Lookup READ never sees an orphan without an open descriptor.
+        if held && !retired_in_job {
+            self.forget(serial, 1);
+        }
         if let Some((serial, handle)) = file {
             self.close_retired_file(serial, handle);
         }
@@ -315,9 +320,6 @@ impl Kernel {
             if !retired_in_job || retired_handle != Some(handle) {
                 self.close_directory(serial, handle);
             }
-        }
-        if held && !retired_in_job {
-            self.forget(serial, 1);
         }
         // An inode's last name is gone: so is its AppleDouble companion.
         self.companion_drop_inode(serial);
