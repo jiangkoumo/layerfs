@@ -23,7 +23,7 @@ impl Kernel {
         let directories: Vec<(u64, u64)> = table
             .directories
             .into_iter()
-            .map(|(handle, (serial, _))| (serial, handle))
+            .map(|(handle, serial)| (serial, handle))
             .collect();
         let lookups: Vec<(u64, u64)> = table
             .lookups
