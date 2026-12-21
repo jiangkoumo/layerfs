@@ -811,3 +811,231 @@ fn a_thousand_subdirectories_window_batches_child_directory_counts() {
         .unwrap();
     b.overlay.revoke_kernel_mount(mount).unwrap();
 }
+
+/// Builds a root containing one child directory `target` with exactly `entries`
+/// bindings (3 empty subdirectories placed at the start, middle, and end plus
+/// `entries - 3` regular-file bindings sharing one inode serial).
+fn serial_limit_fixture(entries: u64) -> common::Fixture {
+    assert!(entries >= 3);
+    let store = common::Store::default();
+    let scope = scope_for_seed([79; 32]);
+    let dir_meta = InodeMetadata::Inline(PortableMetadata {
+        mode: 0o755,
+        mtime_seconds: 7,
+        mtime_nanoseconds: 3,
+    });
+    let file_meta = InodeMetadata::Inline(PortableMetadata {
+        mode: 0o644,
+        mtime_seconds: 7,
+        mtime_nanoseconds: 3,
+    });
+    let shared_file = common::file(&store, b"leaf");
+    let inodes = vec![
+        InodeUpdate {
+            serial: 1,
+            value: InodeValue {
+                kind: InodeKind::Directory,
+                content_root: ObjectId::for_bytes(b"limit-root"),
+                metadata_root: dir_meta,
+                namespace_ref_count: 0,
+            },
+        },
+        InodeUpdate {
+            serial: 2,
+            value: InodeValue {
+                kind: InodeKind::Directory,
+                content_root: ObjectId::for_bytes(b"limit-target"),
+                metadata_root: dir_meta,
+                namespace_ref_count: 0,
+            },
+        },
+        InodeUpdate {
+            serial: 3,
+            value: InodeValue {
+                kind: InodeKind::RegularFile,
+                content_root: shared_file,
+                metadata_root: file_meta,
+                namespace_ref_count: 0,
+            },
+        },
+        InodeUpdate {
+            serial: 4,
+            value: InodeValue {
+                kind: InodeKind::Directory,
+                content_root: ObjectId::for_bytes(b"limit-sub-a"),
+                metadata_root: dir_meta,
+                namespace_ref_count: 0,
+            },
+        },
+        InodeUpdate {
+            serial: 5,
+            value: InodeValue {
+                kind: InodeKind::Directory,
+                content_root: ObjectId::for_bytes(b"limit-sub-m"),
+                metadata_root: dir_meta,
+                namespace_ref_count: 0,
+            },
+        },
+        InodeUpdate {
+            serial: 6,
+            value: InodeValue {
+                kind: InodeKind::Directory,
+                content_root: ObjectId::for_bytes(b"limit-sub-z"),
+                metadata_root: dir_meta,
+                namespace_ref_count: 0,
+            },
+        },
+    ];
+    let files = entries - 3;
+    let mut children = Vec::with_capacity(entries as usize);
+    children.push((common::name("a0"), Some(4)));
+    children.push((common::name("f065534_s"), Some(5)));
+    children.push((common::name("z0"), Some(6)));
+    for j in 0..files {
+        children.push((common::name(&format!("f{j:06}")), Some(3)));
+    }
+    children.sort_by(|a, b| a.0.cmp(&b.0));
+    let dir_updates = vec![
+        DirectoryUpdate {
+            parent: 1,
+            changes: vec![(common::name("target"), Some(2))],
+        },
+        DirectoryUpdate {
+            parent: 2,
+            changes: children,
+        },
+        DirectoryUpdate {
+            parent: 4,
+            changes: Vec::new(),
+        },
+        DirectoryUpdate {
+            parent: 5,
+            changes: Vec::new(),
+        },
+        DirectoryUpdate {
+            parent: 6,
+            changes: Vec::new(),
+        },
+    ];
+    let mut sink = store.clone();
+    let mut objects = FilesystemObjects::new(&store, &mut sink);
+    let root = build_filesystem(
+        &mut objects,
+        &FilesystemInput {
+            base: None,
+            scope,
+            root_serial: 1,
+            directories: &dir_updates,
+            inodes: &inodes,
+            new_inodes: &[1, 2, 3, 4, 5, 6],
+            resources: FilesystemResources::default(),
+        },
+        None,
+    )
+    .unwrap()
+    .root;
+    common::Fixture {
+        store,
+        root,
+        scope,
+        bytes: Vec::new(),
+    }
+}
+
+fn measure_single_child_readdirplus(label: &str, entries: u64) -> (u64, u64) {
+    use std::sync::atomic::Ordering;
+    let fixture = serial_limit_fixture(entries);
+    let baseline_fixture = common::Fixture {
+        store: fixture.store.clone(),
+        root: fixture.root,
+        scope: fixture.scope,
+        bytes: Vec::new(),
+    };
+    let b = Bench::over(&format!("kernel-dir-limit-{label}"), fixture, 16 << 20);
+    let baseline = Bench::over(
+        &format!("kernel-dir-limit-base-{label}"),
+        baseline_fixture,
+        16 << 20,
+    );
+    let baseline_base = baseline.workspace.base().unwrap();
+    let target_value = baseline_base.inode(2).unwrap().value;
+    let (level, count) = layerfs_content::filesystem::tree::directory::root_shape(
+        &baseline.fixture.store,
+        layerfs_content::filesystem::DirectoryRoot(target_value.content_root),
+    )
+    .unwrap();
+    assert!(
+        level > 0,
+        "expected multi-level root page for {label}, got level={level}, count={count}"
+    );
+    assert_eq!(count, entries);
+
+    let mount = b.overlay.create_kernel_mount(1).unwrap();
+    let directory = open(&b, mount, 1, 1);
+
+    // Warm root listing & target inode via plain READDIR so the READDIRPLUS
+    // below isolates `subdirs_batch` on `target`.
+    let plain = visit(&b, directory, 2, None).unwrap();
+    let plain_batch = plain.finish(Some(&b.workspace.base().unwrap())).unwrap();
+    assert_eq!(plain_batch.entries.len(), 1);
+    assert_eq!(b.cache.diagnostics().unwrap().directory_counts, 1);
+
+    let store = &b.fixture.store;
+    let before = store.batches.load(Ordering::Relaxed);
+    let window = visit_with(&b, directory, 2, None, true).unwrap();
+    let base = b.workspace.base().unwrap();
+    let listed = window.finish_with(Some(&base), true).unwrap();
+    let batches = store.batches.load(Ordering::Relaxed) - before;
+
+    assert_eq!(listed.entries.len(), 1);
+    assert_eq!(listed.entries[0].name, b"target");
+    assert_eq!(b.cache.diagnostics().unwrap().directory_counts, 2);
+    let stat = listed.entries[0].stat.as_ref().expect("target stat");
+    let expected_subdirs = baseline_base.subdirs(target_value).unwrap();
+    assert_eq!(expected_subdirs, 3);
+    assert_eq!(stat.subdirs, expected_subdirs);
+    assert_eq!(
+        stat.subdirs.saturating_add(2),
+        expected_subdirs.saturating_add(2)
+    );
+    assert_eq!(stat.subdirs.saturating_add(2), 5);
+
+    // Warm re-read hits remembered count with 0 Store batches.
+    let before_warm = store.batches.load(Ordering::Relaxed);
+    let warm = visit_with(&b, directory, 2, None, true).unwrap();
+    let warm_listed = warm.finish_with(Some(&base), true).unwrap();
+    assert_eq!(warm_listed.entries, listed.entries);
+    assert_eq!(store.batches.load(Ordering::Relaxed) - before_warm, 0);
+
+    b.overlay
+        .close_kernel_directory(directory.mount(), directory.serial(), directory.owner_id())
+        .unwrap();
+    b.overlay.revoke_kernel_mount(mount).unwrap();
+    (batches, stat.subdirs)
+}
+
+#[test]
+fn subdirs_batch_serial_limit_boundary_batches_at_limit_and_falls_back_above() {
+    // Production `SERIAL_BATCH_LIMIT` is 131,072. At the limit, `subdirs_batch`
+    // gathers all child pages level by level and resolves kinds in one
+    // `lookup_many` wave (a handful of Store batches). Above the limit
+    // (131,073), it falls back to `subdirs_among`, which streams leaf pages
+    // one by one through `list_after` (hundreds of single-page Store batches).
+    let (at_limit_batches, at_limit_subdirs) =
+        measure_single_child_readdirplus("at-limit", 131_072);
+    let (above_limit_batches, above_limit_subdirs) =
+        measure_single_child_readdirplus("above-limit", 131_073);
+    assert_eq!((at_limit_subdirs, above_limit_subdirs), (3, 3));
+    assert!(
+        at_limit_batches <= 10,
+        "expected grouped batch path at 131,072 entries to take <= 10 Store batches, got {at_limit_batches}"
+    );
+    assert!(
+        above_limit_batches >= 100,
+        "expected subdirs_among fallback at 131,073 entries to issue >= 100 single-page Store batches, got {above_limit_batches}"
+    );
+    assert!(
+        above_limit_batches > at_limit_batches.saturating_mul(10),
+        "expected fallback ({above_limit_batches} batches) to far exceed batch path ({at_limit_batches} batches)"
+    );
+}
