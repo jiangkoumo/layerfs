@@ -78,7 +78,7 @@ Store I/O ([`ports/overlay.rs`](../../../../engine/crates/layerfs-vfs/src/ports/
 
 | Behaviour | Detail | Source |
 | --- | --- | --- |
-| Demand reads | Every answer reads only the objects it needs: inode table pages, directory pages, metadata root, file mapping (`plan_read` at most 128 KiB) | [`read.rs`](../../../../engine/crates/layerfs-vfs/src/base/read.rs) |
+| Demand reads | Every answer reads only the objects it needs: inode table pages, directory pages, metadata root, file mapping (`plan_read` at most 256 KiB) | [`read.rs`](../../../../engine/crates/layerfs-vfs/src/base/read.rs) |
 | Older roots | `at(root)` lets a read window that names an older root (an unlinked file, a captured reader) read it after an install moved on | same |
 | Authentication | Every fetched object is checked against `CANONICAL_BYTES` and hashed back to its `ObjectId` unless the provider reports [`AuthenticatedObjects::authenticates_upstream`](../../../../core/crates/layerfs-content/src/object/access.rs) (which [`StorePorts`](../../../../engine/crates/layerfs-store-service/src/store/ports.rs) does after `layerfs-storage` authentication); provider errors stay with the source and are never cached | [`fetch.rs`](../../../../engine/crates/layerfs-vfs/src/base/fetch.rs) |
 | Cache | Two-segment bounded allowance: normal LRU over objects (charge `len + 256`), file lengths (`8 + 256`) and portable metadata (`16 + 256`), plus a FIFO probation segment capped at `1/4` of the allowance (16 MiB on the 64 MiB daemon; 4 MiB on the 16 MiB Store-service) exclusively for speculative small-file sibling prefetches (1st demand hit marks used in place; 2nd demand hit promotes to normal LRU; at `1/4` only oldest probation entries are evicted so speculative payloads cannot displace > `1/4` of tree/metadata entries; chunked read-ahead bypasses probation into normal LRU). An object larger than the space left after the sibling reservation bypasses retention; eviction never changes authoritative state | [`cache.rs`](../../../../engine/crates/layerfs-vfs/src/base/cache.rs) |
@@ -157,7 +157,7 @@ reading, not retrying.
 
 | Limit or failure | Value or error | Source |
 | --- | --- | --- |
-| One write, one read, one listing window | `WRITE_WINDOW` 256 KiB, `READ_WINDOW` 128 KiB, `PAGE_ROWS` 1,024 names (whiteouts included); larger work is several windows | [`file/write.rs`](../../../../engine/crates/layerfs-vfs/src/operations/file/write.rs), [`file/read.rs`](../../../../engine/crates/layerfs-vfs/src/operations/file/read.rs), [`namespace/list.rs`](../../../../engine/crates/layerfs-vfs/src/operations/namespace/list.rs) |
+| One write, one read, one listing window | `WRITE_WINDOW` 256 KiB, `READ_WINDOW` 256 KiB, `PAGE_ROWS` 1,024 names (whiteouts included); larger work is several windows | [`file/write.rs`](../../../../engine/crates/layerfs-vfs/src/operations/file/write.rs), [`file/read.rs`](../../../../engine/crates/layerfs-vfs/src/operations/file/read.rs), [`namespace/list.rs`](../../../../engine/crates/layerfs-vfs/src/operations/namespace/list.rs) |
 | Total files, names, edits or Workspace size | No cap | [`operations/outcomes.rs`](../../../../engine/crates/layerfs-vfs/src/operations/outcomes.rs) |
 | Largest file offset | `i64::MAX`; past it `Refusal::TooLarge` (EFBIG) | [`file/write.rs`](../../../../engine/crates/layerfs-vfs/src/operations/file/write.rs) |
 | Name length | 255 bytes | [`namespace/list.rs`](../../../../engine/crates/layerfs-vfs/src/operations/namespace/list.rs) |
