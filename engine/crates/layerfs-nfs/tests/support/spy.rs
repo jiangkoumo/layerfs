@@ -51,6 +51,8 @@ pub struct Watch {
     pub visits: AtomicU64,
     /// One GETATTR whose decided owner answer should wait before the export sees it.
     pub pause_getattr: Mutex<Option<PauseGetattr>>,
+    /// One LOOKUP whose decided owner answer should wait before the export sees it.
+    pub pause_lookup: Mutex<Option<PauseLookup>>,
     pub pause_read: Mutex<Option<PauseRead>>,
     pub pause_mutation: Mutex<Option<PauseMutation>>,
     /// One directory window that, once read, waits before the export sees it.
@@ -66,10 +68,16 @@ pub struct Watch {
     pub directory_attributes: AtomicU64,
     pub cookie_publishes: AtomicU64,
     pub forgets: AtomicU64,
+    pub forget_batches: Mutex<Vec<Vec<(u64, u64)>>>,
 }
 pub struct PauseGetattr {
     pub serial: u64,
     pub observed: mpsc::Sender<()>,
+    pub resume: mpsc::Receiver<()>,
+}
+pub struct PauseLookup {
+    pub name: Vec<u8>,
+    pub entered: mpsc::Sender<Option<u64>>,
     pub resume: mpsc::Receiver<()>,
 }
 pub struct PauseRead {
@@ -206,26 +214,47 @@ impl RequestServices for Request {
     ) -> ServiceFuture<'_, ServiceReply<Arc<KernelReadOutcome>>> {
         self.watch.visits.fetch_add(1, Ordering::AcqRel);
         let getattr = matches!(operation, KernelReadOperation::Getattr { .. });
+        let lookup_match = match &operation {
+            KernelReadOperation::Lookup { name, held, .. } => {
+                Some((name.as_bytes().to_vec(), *held))
+            }
+            _ => None,
+        };
         let future = self
             .inner
             .observe_visit(mount, request, serial, handle, operation, facts);
-        if !getattr {
+        if !getattr && lookup_match.is_none() {
             return future;
         }
         Box::pin(async move {
             let reply = future.await?;
             if matches!(&reply.get().decision, Some(KernelReadDecision::Value(_))) {
-                let pause = {
-                    let mut slot = self.watch.pause_getattr.lock().unwrap();
-                    if slot.as_ref().is_some_and(|pause| pause.serial == serial) {
-                        slot.take()
-                    } else {
-                        None
+                if getattr {
+                    let pause = {
+                        let mut slot = self.watch.pause_getattr.lock().unwrap();
+                        if slot.as_ref().is_some_and(|pause| pause.serial == serial) {
+                            slot.take()
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(pause) = pause {
+                        pause.observed.send(()).unwrap();
+                        pause.resume.recv_timeout(Duration::from_secs(5)).unwrap();
                     }
-                };
-                if let Some(pause) = pause {
-                    pause.observed.send(()).unwrap();
-                    pause.resume.recv_timeout(Duration::from_secs(5)).unwrap();
+                } else if let Some((name, held)) = lookup_match {
+                    let pause = {
+                        let mut slot = self.watch.pause_lookup.lock().unwrap();
+                        if slot.as_ref().is_some_and(|pause| pause.name == name) {
+                            slot.take()
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(pause) = pause {
+                        pause.entered.send(held).unwrap();
+                        pause.resume.recv_timeout(Duration::from_secs(5)).unwrap();
+                    }
                 }
             }
             Ok(reply)
@@ -274,6 +303,11 @@ impl RequestServices for Request {
         mount: KernelMount,
         forgets: Vec<(u64, u64)>,
     ) -> ServiceFuture<'_, ServiceReply<()>> {
+        self.watch
+            .forget_batches
+            .lock()
+            .unwrap()
+            .push(forgets.clone());
         self.inner.forget_batch(mount, forgets)
     }
     fn release_mount(

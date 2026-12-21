@@ -35,6 +35,11 @@ const WINDOW_BYTES: usize = 64 * 1024;
 /// [`BaseView::subdirs_batch`].
 const SERIAL_BATCH_LIMIT: usize = 131_072;
 
+#[cfg(test)]
+std::thread_local! {
+    static SUBDIRS_AMONG_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 const NOT_REMEMBERED: ContentError = ContentError::ProviderFailure {
     what: "base directory count not resident",
 };
@@ -105,6 +110,8 @@ impl BaseView {
         if client.is_resident() {
             return Err(NOT_REMEMBERED);
         }
+        #[cfg(test)]
+        SUBDIRS_AMONG_CALLS.with(|calls| calls.set(calls.get() + 1));
         let mut work = DirectoryReadWork::default();
         let mut after: Option<PathName> = None;
         let (mut listed, mut count) = (0_u64, 0_u64);
@@ -146,6 +153,14 @@ impl BaseView {
     pub(crate) fn subdirs_batch(
         &self,
         directories: &[InodeValue],
+    ) -> ContentResult<BTreeMap<ObjectId, u64>> {
+        self.subdirs_batch_with_limit(directories, SERIAL_BATCH_LIMIT)
+    }
+
+    fn subdirs_batch_with_limit(
+        &self,
+        directories: &[InodeValue],
+        serial_limit: usize,
     ) -> ContentResult<BTreeMap<ObjectId, u64>> {
         let mut counts = BTreeMap::new();
         if directories.is_empty() {
@@ -199,7 +214,7 @@ impl BaseView {
                     return Err(ContentError::InvalidRecord("directory entry count"));
                 }
                 ready.push((root, page.serials));
-            } else if page.count <= SERIAL_BATCH_LIMIT as u64 {
+            } else if page.count <= serial_limit as u64 {
                 let dir_idx = multi.len();
                 multi.push(PendingDir {
                     root,
@@ -247,7 +262,7 @@ impl BaseView {
             let mut spans = Vec::new();
             while index < ready.len() {
                 let len = ready[index].1.len();
-                if !spans.is_empty() && wave_serials.len() + len > SERIAL_BATCH_LIMIT {
+                if !spans.is_empty() && wave_serials.len() + len > serial_limit {
                     break;
                 }
                 let start = wave_serials.len();
@@ -314,5 +329,292 @@ impl BaseView {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{CanonicalCache, CanonicalClient, ViewStat};
+    use layerfs_content::filesystem::tree::attribute::PortableMetadata;
+    use layerfs_content::filesystem::tree::directory::root_shape;
+    use layerfs_content::filesystem::{
+        build_filesystem, scope_for_seed, DirectoryUpdate, FilesystemInput, FilesystemObjects,
+        FilesystemResources, InodeScope, InodeUpdate,
+    };
+    use layerfs_content::object::inode_leaf::InodeMetadata;
+    use layerfs_content::{FinalizedConsumer, FinalizedObject};
+    use std::sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex,
+    };
+
+    #[derive(Clone, Default)]
+    struct MemStore {
+        objects: Arc<Mutex<BTreeMap<ObjectId, Vec<u8>>>>,
+        batches: Arc<AtomicU64>,
+    }
+    impl AuthenticatedObjects for MemStore {
+        fn read_canonical_batch(&self, ids: &[ObjectId]) -> ContentResult<Vec<Vec<u8>>> {
+            self.batches.fetch_add(1, Ordering::Relaxed);
+            let objects = self.objects.lock().unwrap();
+            ids.iter()
+                .map(|id| objects.get(id).cloned().ok_or(ContentError::MissingObject))
+                .collect()
+        }
+    }
+    impl FinalizedConsumer for MemStore {
+        fn accept(&mut self, object: FinalizedObject) -> ContentResult<()> {
+            self.objects
+                .lock()
+                .unwrap()
+                .insert(object.id(), object.canonical().to_vec());
+            Ok(())
+        }
+    }
+
+    struct Fixture {
+        store: MemStore,
+        root: FilesystemRootId,
+        scope: InodeScope,
+        large_serial: u64,
+        small_serial: u64,
+    }
+
+    impl Fixture {
+        fn view(&self) -> BaseView {
+            let client = Arc::new(CanonicalClient::with_cache(
+                Arc::new(self.store.clone()),
+                None,
+                Arc::new(CanonicalCache::new(16 << 20)),
+            ));
+            BaseView::open(client, self.root, self.scope).unwrap()
+        }
+    }
+
+    fn build_limit_fixture() -> Fixture {
+        let store = MemStore::default();
+        let scope = scope_for_seed([91; 32]);
+        let dir_meta = InodeMetadata::Inline(PortableMetadata {
+            mode: 0o755,
+            mtime_seconds: 1,
+            mtime_nanoseconds: 0,
+        });
+        let file_meta = InodeMetadata::Inline(PortableMetadata {
+            mode: 0o644,
+            mtime_seconds: 1,
+            mtime_nanoseconds: 0,
+        });
+        let shared_file = ObjectId::for_bytes(b"limit-test-file");
+        let mut next_serial = 4_u64;
+        let mut inodes = vec![
+            InodeUpdate {
+                serial: 1,
+                value: InodeValue {
+                    kind: InodeKind::Directory,
+                    content_root: ObjectId::for_bytes(b"root"),
+                    metadata_root: dir_meta,
+                    namespace_ref_count: 0,
+                },
+            },
+            InodeUpdate {
+                serial: 2,
+                value: InodeValue {
+                    kind: InodeKind::Directory,
+                    content_root: ObjectId::for_bytes(b"large"),
+                    metadata_root: dir_meta,
+                    namespace_ref_count: 0,
+                },
+            },
+            InodeUpdate {
+                serial: 3,
+                value: InodeValue {
+                    kind: InodeKind::Directory,
+                    content_root: ObjectId::for_bytes(b"small"),
+                    metadata_root: dir_meta,
+                    namespace_ref_count: 0,
+                },
+            },
+        ];
+        let mut dir_updates = Vec::new();
+        let mut add_children =
+            |parent: u64, files: usize, sub_names: &[&str]| -> Vec<(PathName, Option<u64>)> {
+                let mut changes = Vec::with_capacity(files + sub_names.len());
+                for j in 0..files {
+                    let s = next_serial;
+                    next_serial += 1;
+                    inodes.push(InodeUpdate {
+                        serial: s,
+                        value: InodeValue {
+                            kind: InodeKind::RegularFile,
+                            content_root: shared_file,
+                            metadata_root: file_meta,
+                            namespace_ref_count: 0,
+                        },
+                    });
+                    changes.push((PathName::new(&format!("f{j:03}")).unwrap(), Some(s)));
+                }
+                for name in sub_names {
+                    let s = next_serial;
+                    next_serial += 1;
+                    inodes.push(InodeUpdate {
+                        serial: s,
+                        value: InodeValue {
+                            kind: InodeKind::Directory,
+                            content_root: ObjectId::for_bytes(&s.to_le_bytes()),
+                            metadata_root: dir_meta,
+                            namespace_ref_count: 0,
+                        },
+                    });
+                    changes.push((PathName::new(name).unwrap(), Some(s)));
+                    dir_updates.push(DirectoryUpdate {
+                        parent: s,
+                        changes: Vec::new(),
+                    });
+                }
+                let _ = parent;
+                changes.sort_by(|a, b| a.0.cmp(&b.0));
+                changes
+            };
+
+        // 1,000 entries total: 997 files + 3 subdirs spread across leaf pages.
+        let large_changes = add_children(2, 997, &["a0", "f500_s", "z0"]);
+        // 200 entries total: 198 files + 2 subdirs.
+        let small_changes = add_children(3, 198, &["s0", "s1"]);
+        dir_updates.push(DirectoryUpdate {
+            parent: 1,
+            changes: vec![
+                (PathName::new("large").unwrap(), Some(2)),
+                (PathName::new("small").unwrap(), Some(3)),
+            ],
+        });
+        dir_updates.push(DirectoryUpdate {
+            parent: 2,
+            changes: large_changes,
+        });
+        dir_updates.push(DirectoryUpdate {
+            parent: 3,
+            changes: small_changes,
+        });
+        dir_updates.sort_by_key(|update| update.parent);
+        let new: Vec<u64> = (1..next_serial).collect();
+        let mut sink = store.clone();
+        let mut objects = FilesystemObjects::new(&store, &mut sink);
+        let root = build_filesystem(
+            &mut objects,
+            &FilesystemInput {
+                base: None,
+                scope,
+                root_serial: 1,
+                directories: &dir_updates,
+                inodes: &inodes,
+                new_inodes: &new,
+                resources: FilesystemResources::default(),
+            },
+            None,
+        )
+        .unwrap()
+        .root;
+        Fixture {
+            store,
+            root,
+            scope,
+            large_serial: 2,
+            small_serial: 3,
+        }
+    }
+
+    #[test]
+    fn production_serial_batch_limit_is_131072() {
+        assert_eq!(SERIAL_BATCH_LIMIT, 131_072);
+    }
+
+    #[test]
+    fn subdirs_batch_limit_boundary_batches_at_limit_and_falls_back_above() {
+        let fixture = build_limit_fixture();
+        let baseline = fixture.view();
+        let large_val = baseline.inode(fixture.large_serial).unwrap().value;
+        let small_val = baseline.inode(fixture.small_serial).unwrap().value;
+        let (large_level, large_count) =
+            root_shape(&fixture.store, DirectoryRoot(large_val.content_root)).unwrap();
+        assert!(
+            large_level > 0,
+            "expected multi-level root page for large dir, got level={large_level}, count={large_count}"
+        );
+        assert_eq!(large_count, 1_000);
+        let (small_level, small_count) =
+            root_shape(&fixture.store, DirectoryRoot(small_val.content_root)).unwrap();
+        assert_eq!((small_level, small_count), (0, 200));
+
+        let expected_large = baseline.subdirs(large_val).unwrap();
+        let expected_small = baseline.subdirs(small_val).unwrap();
+        assert_eq!((expected_large, expected_small), (3, 2));
+
+        // Side 1: count == limit (1,000 == 1,000) takes the batch path, never `subdirs_among`.
+        let at_limit = fixture.view();
+        SUBDIRS_AMONG_CALLS.with(|calls| calls.set(0));
+        let before_batch = fixture.store.batches.load(Ordering::Relaxed);
+        let batched = at_limit
+            .subdirs_batch_with_limit(&[large_val, small_val], 1_000)
+            .unwrap();
+        let batch_batches = fixture.store.batches.load(Ordering::Relaxed) - before_batch;
+        let batch_fallbacks = SUBDIRS_AMONG_CALLS.with(|calls| calls.get());
+        assert_eq!(
+            batch_fallbacks, 0,
+            "count == limit must stay on batch path, not call subdirs_among"
+        );
+        assert_eq!(batched[&large_val.content_root], expected_large);
+        assert_eq!(batched[&small_val.content_root], expected_small);
+
+        // Side 2: count == limit + 1 (1,000 > 999) falls back to `subdirs_among` for `large`
+        // while keeping `small` (200 <= 999) on the batch path.
+        let above_limit = fixture.view();
+        SUBDIRS_AMONG_CALLS.with(|calls| calls.set(0));
+        let before_fallback = fixture.store.batches.load(Ordering::Relaxed);
+        let fallen_back = above_limit
+            .subdirs_batch_with_limit(&[large_val, small_val], 999)
+            .unwrap();
+        let fallback_batches = fixture.store.batches.load(Ordering::Relaxed) - before_fallback;
+        let fallback_calls = SUBDIRS_AMONG_CALLS.with(|calls| calls.get());
+        assert_eq!(
+            fallback_calls, 1,
+            "expected exactly one subdirs_among fallback (for large only), got {fallback_calls}"
+        );
+        assert!(
+            fallback_batches > batch_batches,
+            "expected fallback windowed listing to issue more batches ({fallback_batches}) than batch path ({batch_batches})"
+        );
+        assert_eq!(fallen_back[&large_val.content_root], expected_large);
+        assert_eq!(fallen_back[&small_val.content_root], expected_small);
+
+        // Verify ViewStat projection (`subdirs` and POSIX directory `st_nlink = 2 + subdirs`).
+        let large_stat = ViewStat::of_base(
+            crate::BaseStat {
+                serial: fixture.large_serial,
+                value: large_val,
+                metadata: PortableMetadata {
+                    mode: 0o755,
+                    mtime_seconds: 1,
+                    mtime_nanoseconds: 0,
+                },
+                logical_len: 0,
+            },
+            fallen_back[&large_val.content_root],
+        );
+        assert_eq!(large_stat.subdirs, 3);
+        assert_eq!(large_stat.subdirs.saturating_add(2), 5);
+
+        // Warm re-read after fallback hits remembered counts with 0 batches and 0 fallbacks.
+        SUBDIRS_AMONG_CALLS.with(|calls| calls.set(0));
+        let before_warm = fixture.store.batches.load(Ordering::Relaxed);
+        let warm = above_limit
+            .subdirs_batch_with_limit(&[large_val, small_val], 999)
+            .unwrap();
+        assert_eq!(warm, fallen_back);
+        assert_eq!(
+            fixture.store.batches.load(Ordering::Relaxed) - before_warm,
+            0
+        );
+        assert_eq!(SUBDIRS_AMONG_CALLS.with(|calls| calls.get()), 0);
     }
 }

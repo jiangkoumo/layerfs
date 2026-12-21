@@ -628,7 +628,7 @@ fn wide_subdir_fixture(dirs: u64) -> common::Fixture {
         root_changes.push((common::name(&format!("d{i:04}")), Some(dir_serial)));
         let mut children = Vec::new();
         let files = if i == dirs / 2 {
-            400
+            1_000
         } else if i % 10 != 0 {
             1
         } else {
@@ -647,6 +647,28 @@ fn wide_subdir_fixture(dirs: u64) -> common::Fixture {
                 },
             });
             children.push((common::name(&format!("f{j:03}")), Some(f)));
+        }
+        if i == dirs / 2 {
+            // Place nested subdirs across first, middle, and last leaf pages
+            // so missing any child page in `subdirs_batch` BFS breaks the count.
+            for name in ["a0", "f500_s", "z0"] {
+                let sub = next_serial;
+                next_serial += 1;
+                inodes.push(InodeUpdate {
+                    serial: sub,
+                    value: InodeValue {
+                        kind: InodeKind::Directory,
+                        content_root: ObjectId::for_bytes(&sub.to_le_bytes()),
+                        metadata_root: dir_meta,
+                        namespace_ref_count: 0,
+                    },
+                });
+                children.push((common::name(name), Some(sub)));
+                dir_updates.push(DirectoryUpdate {
+                    parent: sub,
+                    changes: Vec::new(),
+                });
+            }
         }
         if i % 5 == 0 && i % 10 != 0 {
             let sub_count = (i % 3) + 1;
@@ -669,6 +691,7 @@ fn wide_subdir_fixture(dirs: u64) -> common::Fixture {
                 });
             }
         }
+        children.sort_by(|a, b| a.0.cmp(&b.0));
         dir_updates.push(DirectoryUpdate {
             parent: dir_serial,
             changes: children,
@@ -744,11 +767,36 @@ fn a_thousand_subdirectories_window_batches_child_directory_counts() {
         "expected <= 5 upstream batches for 1,000 subdirs, got {batches}"
     );
     let baseline_base = baseline.workspace.base().unwrap();
+    let special = listed
+        .entries
+        .iter()
+        .find(|entry| entry.name == b"d0500")
+        .expect("multi-level subdirectory d0500");
+    let special_value = baseline_base.inode(special.serial).unwrap().value;
+    let (special_level, special_count) = layerfs_content::filesystem::tree::directory::root_shape(
+        &baseline.fixture.store,
+        layerfs_content::filesystem::DirectoryRoot(special_value.content_root),
+    )
+    .unwrap();
+    assert!(
+        special_level > 0,
+        "expected multi-level root page (level > 0) for d0500, got level={special_level}, count={special_count}"
+    );
+    assert_eq!(special_count, 1_003);
+    let special_stat = special.stat.as_ref().expect("d0500 stat");
+    assert_eq!(special_stat.subdirs, 3);
+    assert_eq!(special_stat.subdirs.saturating_add(2), 5);
     for entry in &listed.entries {
         let stat = entry.stat.as_ref().expect("entry stat");
         let expected_value = baseline_base.inode(entry.serial).unwrap().value;
         let expected_subdirs = baseline_base.subdirs(expected_value).unwrap();
         assert_eq!(stat.subdirs, expected_subdirs, "subdir {:?}", entry.name);
+        assert_eq!(
+            stat.subdirs.saturating_add(2),
+            expected_subdirs.saturating_add(2),
+            "st_nlink {:?}",
+            entry.name
+        );
     }
 
     // Re-reading hits remembered counts with 0 Store batches.

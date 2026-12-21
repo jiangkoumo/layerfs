@@ -812,3 +812,61 @@ fn repeated_lookup_of_known_serial_issues_no_forget() {
     assert_eq!(outstanding, 0);
     fs::remove_dir_all(base).unwrap();
 }
+
+#[test]
+fn repeated_root_lookup_issues_no_forget() {
+    let base = temp("root-lookup-forget");
+    let tree = base.join("tree");
+    fs::create_dir_all(tree.join("sub")).unwrap();
+    let rig = rig::Rig::new(&tree, &base.join("rig"), Duration::from_secs(30));
+    let watch = Arc::new(spy::Watch::default());
+    let services = Arc::new(spy::Spy {
+        inner: Arc::new(layerfs_daemon::Mounted(rig.bound.clone())),
+        watch: watch.clone(),
+    });
+    let server = rig.export_services(
+        TcpListener::bind("127.0.0.1:0").unwrap(),
+        services,
+        UID,
+        GID,
+        false,
+    );
+    let mut c = Client::connect(server.local_addr(), UID, GID);
+    let root = c.mnt("/");
+    let root_attr = c.getattr(&root).unwrap();
+    let (sub_h, _) = c.lookup(&root, b"sub").unwrap();
+
+    let forgets_before = watch.forgets.load(Ordering::Acquire);
+    let forget_batches_before = watch.forget_batches.lock().unwrap().len();
+    let visits_before = watch.visits.load(Ordering::Acquire);
+    for _ in 0..10 {
+        let (dot_h, dot_a) = c.lookup(&root, b".").unwrap();
+        assert_eq!((dot_h, dot_a), (root.clone(), root_attr.clone()));
+        let (dotdot_h, dotdot_a) = c.lookup(&root, b"..").unwrap();
+        assert_eq!((dotdot_h, dotdot_a), (root.clone(), root_attr.clone()));
+        assert_eq!(c.getattr(&root).unwrap(), root_attr);
+        let (up_h, up_a) = c.lookup(&sub_h, b"..").unwrap();
+        assert_eq!((up_h, up_a), (root.clone(), root_attr.clone()));
+    }
+    assert_eq!(
+        watch.forgets.load(Ordering::Acquire) - forgets_before,
+        0,
+        "repeated root revisit must not issue forget"
+    );
+    assert_eq!(
+        watch.forget_batches.lock().unwrap().len() - forget_batches_before,
+        0,
+        "repeated root revisit must not issue forget_batch"
+    );
+    assert_eq!(
+        watch.visits.load(Ordering::Acquire) - visits_before,
+        40,
+        "each root LOOKUP/GETATTR executes one owner visit"
+    );
+
+    drop(c);
+    let released = server.stop();
+    let (_, outstanding) = rig.stop(released);
+    assert_eq!(outstanding, 0);
+    fs::remove_dir_all(base).unwrap();
+}
