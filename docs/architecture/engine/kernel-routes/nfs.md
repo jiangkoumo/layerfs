@@ -23,20 +23,23 @@ The daemon starts it and has the host's own NFS client mount it.
  | Server                                                         |
  |  thread layerfs-nfs-accept                                     |
  |  thread layerfs-nfs-connection (one per TCP connection)        |
- |    Records::read -> answer(call) -> write_record -> Tickets::replied
+ |    Records::read -> inline or worker pool (read-only NFSv3)    |
+ |    mutating calls drain in-flight reads -> strict arrival order|
+ |    answer_guarded(call) -> write_record -> Tickets::replied    |
+ |  thread layerfs-nfs-worker-* (lazy bounded pool, 4..=8)        |
  |  Kernel (synthetic kernel, shared by all connections)          |
  |    lookups, parents, files, directories, silly names,          |
  |    verifiers, names, refreshing;  Companions (AppleDouble)     |
  +----+-----------------------------------------------------------+
       | MountServices::request(&Fence) -> RequestServices
- daemon Mounted -> Workspace owner jobs, Store readers
+ daemon Mounted -> Workspace owner jobs, Store readers (4..=8 on contention)
 ```
 
 | Item | Meaning | Source |
 | --- | --- | --- |
-| `Server::start` | Starts the accept thread; one connection serves one call at a time, in arrival order | [`server.rs`](../../../../engine/crates/layerfs-nfs/src/server.rs) |
+| `Server::start` | Starts the accept thread (capped at `MAX_CONNECTIONS` = 32 concurrent connections, with a 100 ms backoff on `accept()` errors); read-only NFSv3 calls (`READ`, `READDIR`, `READDIRPLUS`, or pipelined metadata reads) dispatch to a lazy bounded worker pool (`4..=8` `layerfs-nfs-worker-*` threads, `MAX_INFLIGHT` = 32 per connection) and concurrent uncaptured SQLite reads spill across the mounted Workspace's lazy bounded reader pool (`4..=8` sessions total on contention), while mutating calls drain in-flight reads on that connection and run in strict arrival order. Each call runs behind `catch_unwind` (replying RPC `SYSTEM_ERR` on panic) with RAII guards for `inflight` counts and `Tickets`, and a worker reply write error immediately shuts down the socket to wake the connection reader | [`server.rs`](../../../../engine/crates/layerfs-nfs/src/server.rs), [`readers.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/bind/readers.rs) |
 | `ExportConfig` | `path` (normally `/`), `uid`/`gid` shown on every inode, `read_only`, `refuse_apple_double`, `lookups_held`, `companion_spill_dir`, `companion_resident_bytes`, `companions_held`; `writable(uid, gid)` is the default | [`server.rs`](../../../../engine/crates/layerfs-nfs/src/server.rs) |
-| `Server::stop` | Stop accepting, shut down and join every connection, then `Kernel::release`: descriptors first, then lookup references. The engine mount stays with the caller | [`server.rs`](../../../../engine/crates/layerfs-nfs/src/server.rs) |
+| `Server::stop` | Stop accepting, shut down and join every connection (draining in-flight read-only calls), shut down and join the worker pool, then `Kernel::release`: descriptors and lookup references together through one `release_mount` request. The engine mount stays with the caller | [`server.rs`](../../../../engine/crates/layerfs-nfs/src/server.rs) |
 | `Kernel` | What a FUSE kernel would hold for a stateless client: one lookup reference per handed-out serial, implicit file and directory descriptors with the facts last published through them, a parent index for `..` | [`references.rs`](../../../../engine/crates/layerfs-nfs/src/kernel/references.rs) |
 | Verifier | One WRITE/COMMIT verifier per export, from the clock and process id under a random key | [`server.rs`](../../../../engine/crates/layerfs-nfs/src/server.rs) |
 | Futures | Run to completion on the connection thread; not ready parks the thread until woken | [`wait.rs`](../../../../engine/crates/layerfs-nfs/src/kernel/wait.rs) |
@@ -60,7 +63,7 @@ read-only export answers each changing procedure `NFS3ERR_ROFS`
 | `rpcvers != 2` | `MSG_DENIED` / `RPC_MISMATCH` 2..2 | [`rpc.rs`](../../../../engine/crates/layerfs-nfs/src/protocol/rpc.rs) |
 | Flavor not `AUTH_NONE`/`AUTH_UNIX`, bad body, or more than 16 groups | `MSG_DENIED` / `AUTH_ERROR` `AUTH_TOOWEAK` | [`rpc.rs`](../../../../engine/crates/layerfs-nfs/src/protocol/rpc.rs) |
 | Unknown program; wrong version | `PROG_UNAVAIL`; `PROG_MISMATCH` 3..3 | [`server.rs`](../../../../engine/crates/layerfs-nfs/src/server.rs) |
-| Unknown procedure; bad arguments | `PROC_UNAVAIL`; `GARBAGE_ARGS` | [`program.rs`](../../../../engine/crates/layerfs-nfs/src/procedures/program.rs) |
+| Unknown procedure; bad arguments; handler panic | `PROC_UNAVAIL`; `GARBAGE_ARGS`; `SYSTEM_ERR` (status 5) | [`program.rs`](../../../../engine/crates/layerfs-nfs/src/procedures/program.rs), [`rpc.rs`](../../../../engine/crates/layerfs-nfs/src/protocol/rpc.rs), [`server.rs`](../../../../engine/crates/layerfs-nfs/src/server.rs) |
 | Record over `RECORD_LIMIT` (2 MiB) | Read error; the connection ends | [`rpc.rs`](../../../../engine/crates/layerfs-nfs/src/protocol/rpc.rs) |
 
 `Reader` bounds-checks every read and declared length; `Writer` pads opaque
@@ -106,7 +109,7 @@ mount (#1254). Handles still carry the serial.
 
 | Synthetic-kernel bound | Value | On reaching it | Source |
 | --- | --- | --- | --- |
-| `LOOKUPS_HELD` (default `lookups_held`) | 65,536 | Least recently used references forgotten down to three quarters; a serial with a descriptor, silly name or held child is skipped; names kept | [`references.rs`](../../../../engine/crates/layerfs-nfs/src/kernel/references.rs) |
+| `LOOKUPS_HELD` (default `lookups_held`) | 65,536 | Least recently used references forgotten down to three quarters in one `forget_batch` request; a serial with a descriptor, silly name or held child is skipped; names kept | [`references.rs`](../../../../engine/crates/layerfs-nfs/src/kernel/references.rs) |
 | `RECENT_KEPT` | 64 most recent uses | Never collected | [`references.rs`](../../../../engine/crates/layerfs-nfs/src/kernel/references.rs) |
 | `FILES_HELD`, `DIRECTORIES_HELD` | 1,024 files, 256 directories | Least recently used descriptor retired. A file descriptor in use closes after the final claim. A directory descriptor a READDIR claims (from choosing it to recording its reply's cookies) is passed over; while all are claimed, none is retired and the table grows past 256, and the next open that finds unclaimed descriptors retires the least recently used until the table is back below 256 | [`descriptors.rs`](../../../../engine/crates/layerfs-nfs/src/kernel/descriptors.rs) |
 | `COOKIES_HELD` (`cookies_held`) | 65,536 listed names | When the table exceeds twice its size after the last pruning (first at 131,072), names are forgotten unless an open descriptor published them, a hash collision pinned them, or this export removed them since the last pruning. The `COOKIES_HELD`-th removal since the last pruning prunes at once, so a pruning keeps at most that many removed names. A cookie is its name's hash, so forgetting renumbers nothing, and a forgotten cookie is found again by listing the directory. Each name is stored once, about 100 B plus the name (about 160 B for a 60-byte name), so about 21 MB at the first pruning; afterwards the table stays at most twice the larger of `COOKIES_HELD` and what a pruning keeps (pinned names, the names the open descriptors published, at most `COOKIES_HELD` removed names) | [`descriptors.rs`](../../../../engine/crates/layerfs-nfs/src/kernel/descriptors.rs) |
@@ -238,14 +241,17 @@ view by another route) is an ordinary Workspace file, never hidden: READDIR
 lists it, and LOOKUP, GETATTR, READ, WRITE, SETATTR, REMOVE and RENAME reach
 the engine as for any other name, so the two agree. To decide, LOOKUP, CREATE,
 REMOVE and RENAME of a `._` name ask the view first (one engine LOOKUP, also
-for a name that turns out to be a companion's or absent); only a name the view
-does not hold uses the companions.
+for a name that turns out to be a companion's or absent) — except inside
+directories created via `MKDIR` during the current mount (`Table::mkdir_clean_dirs`),
+which cannot yet hold a Workspace `._` name and skip the view lookup until
+`RMDIR` or `Server::installed`; only a name the view does not hold uses the
+companions.
 
 | Case | Answer |
 | --- | --- |
 | CREATE of a `._` name the view holds | The ordinary CREATE of that file: UNCHECKED opens it (applying a requested size), GUARDED and EXCLUSIVE answer `NFS3ERR_EXIST`. No companion is made, so nothing shadows it; the attributes a macOS client then stores there go into the Workspace file and a Commit captures them, as on any NFSv3 server |
 | RENAME onto a `._` name the view holds | An ordinary RENAME that replaces it; onto a `._` name the view lacks it stays `NFS3ERR_ACCES` |
-| A companion whose name the view gains later (an install, another route) | The real file answers that name; the companion is unreachable by it and goes with the export or orphan reclamation |
+| A companion whose name the view gains later (an install, another route) | The real file answers that name (`Server::installed` clears `Table::mkdir_clean_dirs` so freshly created directories also check the view again); the companion is unreachable by it and goes with the export or orphan reclamation |
 
 | Bound | Value | Over the bound | Source |
 | --- | --- | --- | --- |

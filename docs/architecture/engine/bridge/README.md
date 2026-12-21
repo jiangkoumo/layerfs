@@ -53,6 +53,7 @@ by [Control: Machines](../../control/machines/workers-and-reach.md).
 | Routes the first record | `InitialRecord::decode` chooses `Control(Call)` or `Install(StoreManifest)` by magic; anything else is refused with no fallback | [`initial_record.rs`](../../../../engine/crates/layerfs-protocol/src/initial_record.rs) |
 | Resolves names with a deadline | `resolve_within` / `resolve_all_within`: numeric IPs directly; otherwise one `getent ahosts` (Linux; in a Sandbox with the runtime layer, `LAYERFS_SANDBOX_RUNTIME`, the bundle's `getent` run by the bundle's loader) or `dscacheutil` (macOS) child, output at most 64 KiB, killed and reaped on every exit; `TimedOut` at the deadline; no shell, no retry, no resolver thread | [`network.rs`](../../../../engine/crates/layerfs-os/src/network.rs) |
 | Names a local process | `LocalProcess { pid, start, boot }` (Linux, macOS) | [`process/identity.rs`](../../../../engine/crates/layerfs-os/src/process/identity.rs) |
+| Reads host memory and kernel pressure | `memory_info` and `PressureMonitor` (`sysctl` + libdispatch `DISPATCH_SOURCE_TYPE_MEMORYPRESSURE` on macOS, `/proc/meminfo` + condvar on Linux) | [`process/memory.rs`](../../../../engine/crates/layerfs-os/src/process/memory.rs), [`process/darwin.rs`](../../../../engine/crates/layerfs-os/src/process/darwin.rs), [`process/linux.rs`](../../../../engine/crates/layerfs-os/src/process/linux.rs) |
 | Reads the macOS mount table, checks unmount identity, mounts/unmounts, and scans directories | `mount_entries` grows its `getfsstat(MNT_NOWAIT)` buffer until all mounts fit; `mount_presence` and `unmount_checked` classify `Mounted`/`Covered`/`Gone` without resolving the mount point; `mount_with_data` and `unmount_checked` call `mount(2)`/`unmount(2)`; `visit_dir_bulk_fd` and `read_dir_bulk*` stream directory entries via `getattrlistbulk(2)` | [`process/darwin.rs`](../../../../engine/crates/layerfs-os/src/process/darwin.rs), [`process/darwin_parse.rs`](../../../../engine/crates/layerfs-os/src/process/darwin_parse.rs) |
 
 ### Control records
@@ -125,7 +126,7 @@ channel and never in env or argv.
 | `limits.handshake_ms` | I/O wait during authentication and the first record |
 | `limits.idle_ttl_ms` | A slot parked in `receive()` this long is reclaimable under admission pressure |
 | `limits.request_deadline_ms` | A request still running this long is expired: slot freed, socket closed, outcome unknown |
-| `limits.cache_bytes`, `namespaces`, `pager_kib` | Shared immutable cache allowance; admitted Workspaces; overlay pager suggestion |
+| `limits.cache_bytes`, `namespaces`, `pager_kib` | Shared immutable cache allowance; admitted Workspaces; per-Workspace overlay pager ceiling |
 | `limits.serial_low_water` | Unconsumed inode serials below which a create reserves early |
 | `store` | `Sqlite { locator, install }` or `Postgres { url, schema, synchronous_commit, authority }` |
 | `idle_exit` | `None` (the daemon never ends by itself), or `Some(IdleExit { after_ms, guard })` for host mode: end after `after_ms` with no bound Workspace once the non-blocking `flock` of the launcher's guard file `guard` succeeds ([Daemon](../daemon/README.md#idle-ending)). An optional trailing section: absent, the record has the bytes it had before the field |

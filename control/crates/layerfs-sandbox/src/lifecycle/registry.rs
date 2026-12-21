@@ -145,8 +145,16 @@ fn daemon_within_kept(
         }
         None => {
             let state = crate::record::discovery::reopen_with(host, store, wait, kept)?;
-            lock(&SANDBOXES)?.insert(key, state.clone());
-            Ok(state)
+            let mut table = lock(&SANDBOXES)?;
+            match table.entry(key) {
+                std::collections::btree_map::Entry::Occupied(existing) => {
+                    Ok(existing.get().clone())
+                }
+                std::collections::btree_map::Entry::Vacant(slot) => {
+                    slot.insert(state.clone());
+                    Ok(state)
+                }
+            }
         }
     }
 }

@@ -152,20 +152,48 @@ fn single_pass_pack_queries_skip_cast_and_read_mmap_configures_reader_only() {
         },
     )
     .unwrap();
-    // Writable session keeps its open validation settings.
+    // Writable session keeps its open validation settings (page_size=4096, mmap_size=0, cache_size=-2048).
+    assert_eq!(h.profile().page_size, 4096);
+    assert_eq!(h.profile().mmap_size, 0);
+    assert_eq!(h.profile().cache_size, -2048);
     h.enable_read_mmap(2_147_418_112).unwrap();
+    assert_eq!(
+        layerfs_persistence::internals::sqlite_mmap_and_cache(&h).unwrap(),
+        (0, -2048)
+    );
 
-    // Read-only session enables mmap and 16 MiB cache after open validation.
+    // Read-only session starts at open defaults and enables 2 GiB mmap + 16 MiB cache.
     let reader = SqliteHandles::open_read_only(
         PersistenceConfig::sqlite(&db_path),
         b"pack-explain-mmap",
         [22; 32],
     )
     .unwrap();
+    assert_eq!(
+        layerfs_persistence::internals::sqlite_mmap_and_cache(&reader).unwrap(),
+        (0, -2048)
+    );
     let before = reader.diagnostics().unwrap();
     reader.enable_read_mmap(2_147_418_112).unwrap();
     let after = reader.diagnostics().unwrap();
     assert_eq!(after.statements - before.statements, 2);
+    assert_eq!(
+        layerfs_persistence::internals::sqlite_mmap_and_cache(&reader).unwrap(),
+        (2_147_418_112, -16384)
+    );
+
+    // Negative mmap budget leaves a read-only session at open defaults.
+    let reader_neg = SqliteHandles::open_read_only(
+        PersistenceConfig::sqlite(&db_path),
+        b"pack-explain-mmap",
+        [22; 32],
+    )
+    .unwrap();
+    reader_neg.enable_read_mmap(-1).unwrap();
+    assert_eq!(
+        layerfs_persistence::internals::sqlite_mmap_and_cache(&reader_neg).unwrap(),
+        (0, -2048)
+    );
 
     // Check bundled SQLite EXPLAIN bytecode for both pack queries in objects/read.rs.
     let db = rusqlite::Connection::open(&db_path).unwrap();

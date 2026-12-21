@@ -90,10 +90,10 @@ Workspace's `WorkspaceState` lives in memory.
 
 | Profile setting | Value | Source |
 | --- | --- | --- |
-| `page_size`, `auto_vacuum` | 4096, `NONE` | [`profile.rs`](../../../../engine/crates/layerfs-overlay/src/backing/profile.rs) |
+| `page_size`, `auto_vacuum` | 16384 when `max_pages` is `None`, 4096 when an explicit `max_pages` quota is set (template copies accept either 4096 or 16384 on readback); `NONE` | [`profile.rs`](../../../../engine/crates/layerfs-overlay/src/backing/profile.rs) |
 | `journal_mode`, `synchronous`, `locking_mode` | `MEMORY`, `OFF`, `EXCLUSIVE` | same |
 | `mmap_size`, `temp_store`, `foreign_keys` | 0, `MEMORY`, `ON` | same |
-| `cache_size` | `-pager_kib` (library default 2048 KiB; Sandbox sets 4096 KiB = 4 MiB per mounted Workspace, 64 MiB at 16 Workspaces, 1 GiB at the 256 maximum), per connection; SQLite's target; pinned/dirty pages and statement/schema memory can exceed it briefly | same, [`serve.rs`](../../../../control/crates/layerfs-sandbox/src/lifecycle/serve.rs) |
+| `cache_size` | `-pager_kib` (library default 2048 KiB; Sandbox and `StoreService` set `pager_kib` = 65536 KiB = 64 MiB as the per-Workspace ceiling, while `Workspaces`'s dynamic cache controller shrinks idle mounts, bounds total `PRAGMA cache_size` by host RAM and pressure via `Overlay::set_pager_kib`, and asks each connection to call `Overlay::release_cache_memory` on `Critical` pressure); pinned/dirty pages and statement/schema memory can exceed it briefly | [`backing/cache.rs`](../../../../engine/crates/layerfs-overlay/src/backing/cache.rs), [`cache_budget.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/owner/roster/cache_budget.rs), [`cache_watcher.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/owner/roster/cache_watcher.rs), [`serve.rs`](../../../../control/crates/layerfs-sandbox/src/lifecycle/serve.rs) |
 | `max_page_count` | `max_pages`, or `u32::MAX - 1` (SQLite's format ceiling) when `None`, which the daemon passes | same, [`startup/lifecycle.rs`](../../../../engine/crates/layerfs-daemon/src/application/startup/lifecycle.rs) |
 | `busy_timeout` | 0 | same |
 
@@ -145,7 +145,7 @@ commits or rolls back with that job's SQL through undo journals.
 | Owner numbers come from one process-wide counter, never reused: a stale token is `Stale`; copying a token acquires nothing | [`file.rs`](../../../../engine/crates/layerfs-overlay/src/custody/file.rs), [`custody.rs`](../../../../engine/crates/layerfs-overlay/src/contract/custody.rs) |
 | Each owner table is indexed by the caller's request too, so custody after a lost reply is observable (`retained_file`, `retained_lookup`); absence never permits a repeat | [`journal.rs`](../../../../engine/crates/layerfs-overlay/src/open/journal.rs) `OwnerTable`, [`lookup.rs`](../../../../engine/crates/layerfs-overlay/src/custody/lookup.rs) |
 | A kernel visit records nothing of its own; a mutation's reply custody (`KernelEffect`) is acquired in the publishing transaction | [`visit.rs`](../../../../engine/crates/layerfs-overlay/src/kernel/visit.rs), [`mutation.rs`](../../../../engine/crates/layerfs-overlay/src/kernel/mutation.rs) |
-| FORGET below zero is `Invalid`; a foreign mount is `Stale`; nothing compensates a lost send | [`kernel/references.rs`](../../../../engine/crates/layerfs-overlay/src/kernel/references.rs) |
+| FORGET below zero is `Invalid`; a foreign mount is `Stale`; nothing compensates a lost send; `kernel_forget_batch` and `release_kernel_mount` batch disposal in one cleanup transaction | [`kernel/references.rs`](../../../../engine/crates/layerfs-overlay/src/kernel/references.rs) |
 | Cookies 1 and 2 are the dot entries; an offset from before the last rewind lists nothing; detached listings are freed after the lock is released | [`kernel_directory.rs`](../../../../engine/crates/layerfs-overlay/src/contract/kernel_directory.rs), [`open/directories.rs`](../../../../engine/crates/layerfs-overlay/src/open/directories.rs) |
 
 ### Operation records

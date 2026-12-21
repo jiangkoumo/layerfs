@@ -265,7 +265,7 @@ fn sync_sandbox_pnpm_rc(sandbox_tmp: &Path, request_environment: &[String]) -> i
     }
     let home = non_empty_env("HOME").map(PathBuf::from);
     let target = sandbox_pnpm_rc_path(sandbox_tmp);
-    let Some(content) = sandbox_pnpm_rc_content(home.as_deref()) else {
+    let Some(content) = sandbox_pnpm_rc_content(home.as_deref())? else {
         match fs::remove_file(&target) {
             Ok(()) => return Ok(()),
             Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
@@ -303,18 +303,24 @@ fn scratch_home_selected(sandbox_tmp: &Path, request_environment: &[String]) -> 
 
 /// Builds the global `pnpm/rc` text placed under the Sandbox's `tmp/` `HOME`,
 /// matching pnpm's host lookup (`$XDG_CONFIG_HOME/pnpm/rc`, else the OS user
-/// pnpm rc) and falling back to the host's platform pnpm store directory.
-fn sandbox_pnpm_rc_content(home: Option<&Path>) -> Option<String> {
+/// pnpm rc) and falling back to the host's platform pnpm store directory only
+/// when the host rc is absent (`NotFound`). Other read/UTF-8 errors are returned
+/// instead of silently writing the default store.
+fn sandbox_pnpm_rc_content(home: Option<&Path>) -> io::Result<Option<String>> {
     if let Some(rc_path) = host_pnpm_rc_path(home) {
-        if let Ok(text) = fs::read_to_string(&rc_path) {
-            return Some(rewrite_rc_store_dir(
-                &text,
-                home,
-                default_pnpm_store_dir(home),
-            ));
+        match fs::read_to_string(&rc_path) {
+            Ok(text) => {
+                return Ok(Some(rewrite_rc_store_dir(
+                    &text,
+                    home,
+                    default_pnpm_store_dir(home),
+                )));
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
         }
     }
-    default_pnpm_store_dir(home).map(|dir| format!("store-dir={}\n", dir.to_string_lossy()))
+    Ok(default_pnpm_store_dir(home).map(|dir| format!("store-dir={}\n", dir.to_string_lossy())))
 }
 
 fn rewrite_rc_store_dir(

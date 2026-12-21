@@ -19,14 +19,64 @@
 //!   `force` ends it with them; one serving none is ended.
 //!
 //! Then that Store's daemon is started once in the Sandbox's environment,
-//! holding at most K Workspaces. Run under the Sandbox folder's guard,
-//! which the mount holds.
+//! holding at most K Workspaces. When an existing daemon answers directly,
+//! placement runs without `serve.lock`; starting, reclaiming or replacing a
+//! daemon takes the Sandbox folder's guard around that placement work only.
 use crate::lifecycle::registry::{self, SandboxState};
-use crate::route::daemon::channel::pool::{Heard, ANSWER_WAIT};
+use crate::record::DaemonRecord;
+use crate::route::daemon::channel::pool::{end_session, Heard, ANSWER_WAIT};
 use crate::route::machine::Host;
 use layerfs_protocol::daemon::DaemonBuild;
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use std::sync::Arc;
+
+enum DaemonProbe {
+    Absent,
+    Ready(Arc<SandboxState>),
+    ContainerGone,
+    GoneOrForced,
+    OtherBuild(String),
+}
+
+fn end_kept(kept: Option<crate::internal::Control>) {
+    if let Some(control) = kept {
+        end_session(control);
+    }
+}
+
+fn probe_daemon(
+    host: &Host,
+    directory: &std::path::Path,
+    force: bool,
+) -> Result<DaemonProbe, SdkRefusal> {
+    match crate::record::discovery::answer_kept(directory, &host.store, ANSWER_WAIT)? {
+        None => Ok(DaemonProbe::Absent),
+        Some((Heard::Gone(_), kept)) => {
+            end_kept(kept);
+            Ok(DaemonProbe::GoneOrForced)
+        }
+        Some((Heard::Busy(why), kept)) => {
+            end_kept(kept);
+            if !force {
+                return Err(no_answer(directory, &host.store, &why));
+            }
+            Ok(DaemonProbe::GoneOrForced)
+        }
+        Some((heard, kept)) => match another_build(host, &heard) {
+            None => match registry::daemon_live_with_control(host, &host.store, kept) {
+                Ok(state) => Ok(DaemonProbe::Ready(state)),
+                Err(gone) if gone.detail.get_bool("containerGone") => {
+                    Ok(DaemonProbe::ContainerGone)
+                }
+                Err(refusal) => Err(refusal),
+            },
+            Some(build) => {
+                end_kept(kept);
+                Ok(DaemonProbe::OtherBuild(build))
+            }
+        },
+    }
+}
 
 /// The daemon of the call's Store in the Sandbox it names, started there
 /// holding at most `workspaces` Workspaces when none answers; with whether
@@ -42,38 +92,46 @@ pub fn place(
 ) -> Result<(Arc<SandboxState>, bool), SdkRefusal> {
     let env = registry::environment(host)?;
     let directory = crate::record::discovery::sandbox_dir(host)?;
-    match crate::record::discovery::answer_kept(&directory, &host.store, ANSWER_WAIT)? {
-        // no daemon of that Store recorded
-        None => {}
-        // gone: its Workspaces are closed before another starts
-        Some((Heard::Gone(_), _)) => crate::lifecycle::serve::reclaim_daemon(host, &host.store)?,
-        // busy, never gone: only `force` ends it, closing its Workspaces
-        Some((Heard::Busy(why), _)) => {
-            if !force {
-                return Err(no_answer(&directory, &host.store, &why));
+    let recorded = crate::record::discovery::daemon_record(&directory, &host.store)?;
+    let prior = if recorded.is_some() {
+        match probe_daemon(host, &directory, force)? {
+            DaemonProbe::Ready(state) => return Ok((state, false)),
+            other => Some(other),
+        }
+    } else {
+        None
+    };
+    start_or_reclaim(host, env, &directory, workspaces, force, (recorded, prior))
+}
+
+fn start_or_reclaim(
+    host: &Host,
+    env: Arc<crate::Sandbox>,
+    directory: &std::path::Path,
+    workspaces: u32,
+    force: bool,
+    (prior_recorded, prior_probe): (Option<DaemonRecord>, Option<DaemonProbe>),
+) -> Result<(Arc<SandboxState>, bool), SdkRefusal> {
+    let _guard = layerfs_store::data::project::record::discovery::guard(directory)?;
+    let current_recorded = crate::record::discovery::daemon_record(directory, &host.store)?;
+    let outcome = match prior_probe {
+        // Reuse the unlocked probe when no concurrent placement updated the daemon record.
+        Some(probe) if current_recorded == prior_recorded => probe,
+        _ => probe_daemon(host, directory, force)?,
+    };
+    match outcome {
+        DaemonProbe::Ready(state) => return Ok((state, false)),
+        DaemonProbe::Absent => {}
+        DaemonProbe::GoneOrForced | DaemonProbe::ContainerGone => {
+            crate::lifecycle::serve::reclaim_daemon(host, &host.store)?;
+        }
+        DaemonProbe::OtherBuild(build) => {
+            let serving = served(directory, &host.store)?;
+            if !serving.is_empty() && !force {
+                return Err(busy(&host.store, &serving, &build));
             }
             crate::lifecycle::serve::reclaim_daemon(host, &host.store)?;
         }
-        Some((heard, kept)) => match another_build(host, &heard) {
-            None => match registry::daemon_live_with_control(host, &host.store, kept) {
-                Ok(state) => return Ok((state, false)),
-                // it ended between the two looks
-                Err(gone) if gone.detail.get_bool("containerGone") => {
-                    crate::lifecycle::serve::reclaim_daemon(host, &host.store)?;
-                }
-                Err(refusal) => return Err(refusal),
-            },
-            Some(build) => {
-                if let Some(control) = kept {
-                    crate::route::daemon::channel::pool::end_session(control);
-                }
-                let serving = served(&directory, &host.store)?;
-                if !serving.is_empty() && !force {
-                    return Err(busy(&host.store, &serving, &build));
-                }
-                crate::lifecycle::serve::reclaim_daemon(host, &host.store)?;
-            }
-        },
     }
     let store = crate::lifecycle::serve::opened(host)?;
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -132,6 +190,7 @@ pub fn runs(build: &DaemonBuild, executable: &std::path::Path) -> bool {
 /// never an identity); `None` when it cannot be read.
 fn sha256_of(path: &std::path::Path) -> Option<[u8; 32]> {
     use sha2::Digest;
+    use std::io::Read;
     use std::os::unix::fs::MetadataExt;
     type Key = (std::path::PathBuf, [i128; 5]);
     static READ: std::sync::Mutex<Vec<(Key, [u8; 32])>> = std::sync::Mutex::new(Vec::new());
@@ -147,13 +206,31 @@ fn sha256_of(path: &std::path::Path) -> Option<[u8; 32]> {
             found.mtime_nsec().into(),
         ],
     );
+    {
+        let read = READ
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((_, sha256)) = read.iter().find(|(known, _)| *known == key) {
+            return Some(*sha256);
+        }
+    }
+    // Stream in 256 KiB chunks outside the cache lock so concurrent mounts never serialize
+    // on disk I/O or allocate a full binary-sized buffer.
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut hasher = sha2::Sha256::new();
+    let mut buf = vec![0u8; 256 * 1024];
+    loop {
+        match file.read(&mut buf) {
+            Ok(0) => break,
+            Ok(read) => hasher.update(&buf[..read]),
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        }
+    }
+    let sha256: [u8; 32] = hasher.finalize().into();
     let mut read = READ
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some((_, sha256)) = read.iter().find(|(known, _)| *known == key) {
-        return Some(*sha256);
-    }
-    let sha256: [u8; 32] = sha2::Sha256::digest(std::fs::read(path).ok()?).into();
     read.retain(|((known, _), _)| known != path);
     read.push((key, sha256));
     Some(sha256)

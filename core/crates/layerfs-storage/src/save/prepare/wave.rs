@@ -2,16 +2,24 @@
 use super::{super::state::State, source::WaveSource};
 use crate::{
     encoding::{
-        delta::read::{BodyCaches, ChainCounters, Resolver},
+        delta::{
+            read::{BodyCaches, ChainCounters, Resolver},
+            select::prepare_full,
+        },
         pool::{program_page::is_program_role, read::PooledCaches, PoolReader},
+        CompressionWorkspace, EncodedRecord,
     },
     error::{StorageError, StorageResult},
     location::{ObjectLocation, Source},
     policy::READ_OBJECT_LIMIT,
     read::hint_failure,
+    save::SaveProfile,
 };
 use layerfs_content::{FinalizedObject, ObjectId, ObjectRole};
 use std::collections::{BTreeMap, BTreeSet};
+
+pub(crate) type PrecomputedFull = (StorageResult<EncodedRecord>, SaveProfile);
+
 impl State<'_> {
     pub(crate) fn reserve_packs(&mut self, required: usize) -> StorageResult<()> {
         if required as i64 <= self.pack_end.saturating_sub(self.next_pack) {
@@ -94,7 +102,7 @@ impl State<'_> {
             self.storage.source.locate(slice)?;
         }
         for (object, base) in &held {
-            self.place(object, Some(*base))?;
+            self.place(object, Some(*base), None)?;
         }
         Ok(())
     }
@@ -150,9 +158,11 @@ impl State<'_> {
                 };
                 let page = &bases[index - start..next - start];
                 self.verify_bases(&objects[index..next], page)?;
+                let mut precomputed = self.precompute_full(&objects, index, next, &prepared)?;
                 for at in index..next {
                     self.prepare_bases(&objects[at..next], &page[at - index..])?;
-                    self.admit(&objects, at, &mut prepared)?;
+                    let pre = precomputed.get_mut(at - index).and_then(Option::take);
+                    self.admit(&objects, at, &mut prepared, pre)?;
                 }
                 drop(admission);
                 index = next;
@@ -161,6 +171,123 @@ impl State<'_> {
         }
         Ok(())
     }
+    fn precompute_full(
+        &mut self,
+        objects: &[FinalizedObject],
+        index: usize,
+        next: usize,
+        prepared: &BTreeMap<ObjectId, usize>,
+    ) -> StorageResult<Vec<Option<PrecomputedFull>>> {
+        let mut results: Vec<Option<PrecomputedFull>> = (0..next - index).map(|_| None).collect();
+        if next - index < 8 {
+            return Ok(results);
+        }
+        let mut seen = BTreeSet::new();
+        let mut batch = Vec::new();
+        let mut bytes = 0usize;
+        for (at, object) in objects.iter().enumerate().take(next).skip(index) {
+            if !matches!(object.role(), ObjectRole::Chunk | ObjectRole::WholeFile) {
+                continue;
+            }
+            let id = object.id();
+            if prepared.contains_key(&id)
+                || !seen.insert(id)
+                || self.deferred.canonical(id).is_some()
+                || self.packer.pending(id)
+                || self.packer.location(id).is_some()
+                || !self.storage.source.located(std::iter::once(id)).is_empty()
+            {
+                continue;
+            }
+            bytes = bytes.saturating_add(object.canonical_len());
+            batch.push((at, object));
+        }
+        if batch.len() < 8 || bytes < 128 * 1024 {
+            return Ok(results);
+        }
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .clamp(2, 6)
+            .min(batch.len() / 4)
+            .max(1);
+        if workers <= 1 {
+            return Ok(results);
+        }
+        while self.encode_regions.len() < workers - 1 {
+            self.encode_regions
+                .push(CompressionWorkspace::new()?.into_region());
+        }
+        let capacities = self.storage.capacities();
+        let chunk_size = batch.len().div_ceil(workers);
+        let parts: Vec<&[(usize, &FinalizedObject)]> = batch.chunks(chunk_size).collect();
+        let mut encoded: Vec<Vec<(usize, StorageResult<EncodedRecord>, SaveProfile)>> =
+            parts.iter().map(|_| Vec::new()).collect();
+        let extra = parts.len() - 1;
+        let mut worker_regions: Vec<Option<Vec<u64>>> =
+            (0..extra).map(|_| self.encode_regions.pop()).collect();
+        let mut worker_results: Vec<StorageResult<()>> = (0..extra).map(|_| Ok(())).collect();
+        let encode_slice = |items: &[(usize, &FinalizedObject)],
+                            out: &mut Vec<(usize, StorageResult<EncodedRecord>, SaveProfile)>,
+                            ws: &mut CompressionWorkspace| {
+            out.reserve(items.len());
+            for &(at, object) in items {
+                let mut profile = SaveProfile::default();
+                let res = prepare_full(
+                    object.canonical(),
+                    object.role(),
+                    &capacities,
+                    ws,
+                    &mut profile,
+                );
+                out.push((at, res, profile));
+            }
+        };
+        let scope_res = std::thread::scope(|scope| -> StorageResult<()> {
+            let mut part_iter = parts.iter().zip(encoded.iter_mut());
+            let first = part_iter.next();
+            for (idx, ((items, out), (region_slot, res_slot))) in part_iter
+                .zip(worker_regions.iter_mut().zip(worker_results.iter_mut()))
+                .enumerate()
+            {
+                std::thread::Builder::new()
+                    .name(format!("layerfs-save-encode-{}", idx + 1))
+                    .spawn_scoped(scope, move || {
+                        let Some(region) = region_slot.take() else {
+                            *res_slot = Err(StorageError::Integrity("missing encode region"));
+                            return;
+                        };
+                        let mut ws = match CompressionWorkspace::in_region(region) {
+                            Ok(ws) => ws,
+                            Err(err) => {
+                                *res_slot = Err(err);
+                                return;
+                            }
+                        };
+                        encode_slice(items, out, &mut ws);
+                        *region_slot = Some(ws.into_region());
+                    })
+                    .map_err(StorageError::Io)?;
+            }
+            if let Some((items, out)) = first {
+                encode_slice(items, out, &mut self.compression);
+            }
+            Ok(())
+        });
+        for region in worker_regions.into_iter().flatten() {
+            self.encode_regions.push(region);
+        }
+        scope_res?;
+        for res in worker_results {
+            res?;
+        }
+        for group in encoded {
+            for (at, res, profile) in group {
+                results[at - index] = Some((res, profile));
+            }
+        }
+        Ok(results)
+    }
     /// Admits `objects[index]`: a duplicate in the wave, an exact reuse or a
     /// new object offered for selection.
     fn admit(
@@ -168,6 +295,7 @@ impl State<'_> {
         objects: &[FinalizedObject],
         index: usize,
         prepared: &mut BTreeMap<ObjectId, usize>,
+        precomputed: Option<PrecomputedFull>,
     ) -> StorageResult<()> {
         let object = &objects[index];
         if let Some(prior) = prepared.get(&object.id()).copied() {
@@ -190,11 +318,16 @@ impl State<'_> {
         }
         // Keep the allocation block, but check the operation that can consume
         // IDs rather than replacing a tail for an entire hypothetical wave.
-        self.place(object, None)
+        self.place(object, None, precomputed)
     }
     /// Places `object`, not seen before in its wave: an exact reuse, or a new
     /// object offered for selection (with `base`, a held one: `offer`).
-    fn place(&mut self, object: &FinalizedObject, base: Option<ObjectId>) -> StorageResult<()> {
+    fn place(
+        &mut self,
+        object: &FinalizedObject,
+        base: Option<ObjectId>,
+        precomputed: Option<PrecomputedFull>,
+    ) -> StorageResult<()> {
         if self.packer.pending(object.id()) {
             let required = self.packer.finish_pack_bound();
             self.reserve_packs(required)?;
@@ -239,7 +372,7 @@ impl State<'_> {
             // One new object group plus every currently unfinished group/queue.
             let required = self.packer.finish_pack_bound() + 1;
             self.reserve_packs(required)?;
-            self.offer(object, base)?;
+            self.offer(object, base, precomputed)?;
         }
         Ok(())
     }

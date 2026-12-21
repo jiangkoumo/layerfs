@@ -125,6 +125,7 @@ fn initialize(path: &Path, config: ProfileConfig, template: Option<&Path>) -> Cr
         let mut profile = super::profile::initialize(
             &connection,
             config,
+            template.is_some(),
             &sql,
             &mut work.connection_configuration_calls,
         )?;
@@ -180,6 +181,7 @@ fn initialize(path: &Path, config: ProfileConfig, template: Option<&Path>) -> Cr
             transaction: Cell::new(super::connection::Transaction::None),
             tickets: std::sync::Arc::new(crate::ReplyTickets::new(identity)),
             issued: Default::default(),
+            pager_kib: Cell::new(u32::try_from(-profile.cache_size).unwrap_or(2048)),
             profile,
             allocation: allocation.take().expect("allocation created"),
         })
