@@ -1,7 +1,9 @@
 //! One export on one loopback TCP listener: MOUNT and NFS on the same port.
 //!
-//! Read-only calls may run concurrently on a bounded worker pool; mutating calls
-//! drain in-flight reads and release publication tickets only after the reply is sent.
+//! `READ` calls (and pipelined `READDIR`/`READDIRPLUS` calls) run on a lazy
+//! bounded worker pool; lightweight metadata reads run inline on the connection
+//! thread without draining workers, and mutating calls drain in-flight workers
+//! and release publication tickets only after the reply is sent.
 use crate::{
     kernel::{mutation::Tickets, Kernel, Released},
     procedures::{
@@ -17,7 +19,7 @@ use std::{
     io,
     net::{Shutdown, SocketAddr, TcpListener, TcpStream},
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         Arc, Condvar, Mutex,
     },
     thread::{self, JoinHandle},
@@ -163,7 +165,7 @@ struct Job {
     record: Vec<u8>,
     writer: Arc<Mutex<TcpStream>>,
     write_err: Arc<AtomicBool>,
-    inflight: Arc<(Mutex<usize>, Condvar)>,
+    inflight: InflightGuard,
 }
 
 struct JobQueue {
@@ -215,21 +217,29 @@ impl JobQueue {
 
 struct WorkerPool {
     queue: Arc<JobQueue>,
-    threads: Mutex<Vec<JoinHandle<()>>>,
+    started: AtomicBool,
+    threads: Mutex<(Vec<JoinHandle<()>>, bool)>,
 }
 impl WorkerPool {
     fn new() -> Self {
         Self {
             queue: Arc::new(JobQueue::new()),
-            threads: Mutex::new(Vec::new()),
+            started: AtomicBool::new(false),
+            threads: Mutex::new((Vec::new(), false)),
         }
     }
     fn ensure_started(&self) -> bool {
-        let mut threads = self
+        if self.started.load(Ordering::Acquire) {
+            return true;
+        }
+        let mut state = self
             .threads
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
-        if !threads.is_empty() {
+        if state.1 {
+            return false;
+        }
+        if !state.0.is_empty() {
             return true;
         }
         let count = thread::available_parallelism()
@@ -242,10 +252,15 @@ impl WorkerPool {
                 .name(format!("layerfs-nfs-worker-{index}"))
                 .spawn(move || worker_loop(queue))
             {
-                threads.push(handle);
+                state.0.push(handle);
             }
         }
-        !threads.is_empty()
+        if !state.0.is_empty() {
+            self.started.store(true, Ordering::Release);
+            true
+        } else {
+            false
+        }
     }
     fn submit(&self, job: Job) -> Result<(), Job> {
         if !self.ensure_started() {
@@ -256,26 +271,85 @@ impl WorkerPool {
     }
     fn shutdown(&self) {
         self.queue.close();
-        let threads = std::mem::take(
-            &mut *self
+        let threads = {
+            let mut state = self
                 .threads
                 .lock()
-                .unwrap_or_else(|poison| poison.into_inner()),
-        );
+                .unwrap_or_else(|poison| poison.into_inner());
+            state.1 = true;
+            self.started.store(false, Ordering::Release);
+            std::mem::take(&mut state.0)
+        };
         for handle in threads {
             drop(handle.join());
         }
     }
 }
 
-struct InflightGuard<'a>(&'a (Mutex<usize>, Condvar));
-impl Drop for InflightGuard<'_> {
+struct Inflight {
+    count: AtomicUsize,
+    lock: Mutex<()>,
+    cv: Condvar,
+}
+impl Inflight {
+    fn new() -> Self {
+        Self {
+            count: AtomicUsize::new(0),
+            lock: Mutex::new(()),
+            cv: Condvar::new(),
+        }
+    }
+    fn active(&self) -> usize {
+        self.count.load(Ordering::Acquire)
+    }
+    fn acquire(self: &Arc<Self>) -> InflightGuard {
+        // Only the owning connection thread increments `count`.
+        if self.count.load(Ordering::Acquire) < MAX_INFLIGHT {
+            self.count.fetch_add(1, Ordering::AcqRel);
+            return InflightGuard(self.clone());
+        }
+        let mut guard = self
+            .lock
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        while self.count.load(Ordering::Acquire) >= MAX_INFLIGHT {
+            guard = self
+                .cv
+                .wait(guard)
+                .unwrap_or_else(|poison| poison.into_inner());
+        }
+        self.count.fetch_add(1, Ordering::AcqRel);
+        drop(guard);
+        InflightGuard(self.clone())
+    }
+    fn drain(&self) {
+        if self.count.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let mut guard = self
+            .lock
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        while self.count.load(Ordering::Acquire) > 0 {
+            guard = self
+                .cv
+                .wait(guard)
+                .unwrap_or_else(|poison| poison.into_inner());
+        }
+    }
+}
+
+struct InflightGuard(Arc<Inflight>);
+impl Drop for InflightGuard {
     fn drop(&mut self) {
-        let (lock, cv) = self.0;
-        let mut count = lock.lock().unwrap_or_else(|poison| poison.into_inner());
-        *count = count.saturating_sub(1);
-        if *count == 0 || *count == MAX_INFLIGHT - 1 {
-            cv.notify_all();
+        let prev = self.0.count.fetch_sub(1, Ordering::AcqRel);
+        if prev == 1 || prev == MAX_INFLIGHT {
+            let _guard = self
+                .0
+                .lock
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            self.0.cv.notify_all();
         }
     }
 }
@@ -290,34 +364,32 @@ impl Drop for TicketGuard<'_> {
     }
 }
 
-struct DrainGuard<'a>(&'a (Mutex<usize>, Condvar));
+struct DrainGuard<'a>(&'a Inflight);
 impl Drop for DrainGuard<'_> {
     fn drop(&mut self) {
-        drain_inflight(self.0);
+        self.0.drain();
     }
 }
 
 fn run_job(job: Job) {
-    let _inflight = InflightGuard(&job.inflight);
+    // Keep `_inflight` outermost so it drops after reply write, `write_err`, and `TicketGuard`.
+    let _inflight = job.inflight;
+    let shared = job.shared;
+    let record = job.record;
+    let writer = job.writer;
+    let write_err = job.write_err;
     let mut guard = TicketGuard {
         tickets: Tickets::default(),
-        shared: &job.shared,
+        shared: &shared,
     };
-    if !job.shared.stopping.load(Ordering::Acquire) && !job.write_err.load(Ordering::Acquire) {
-        if let Some(reply) = answer_guarded(&job.shared, &job.record, &mut guard.tickets) {
-            let sent = {
-                let mut stream = job
-                    .writer
-                    .lock()
-                    .unwrap_or_else(|poison| poison.into_inner());
-                let sent = rpc::write_record(&mut *stream, &reply);
-                if sent.is_err() {
-                    let _ = stream.shutdown(Shutdown::Both);
-                }
-                sent
-            };
-            if sent.is_err() {
-                job.write_err.store(true, Ordering::Release);
+    if !shared.stopping.load(Ordering::Acquire) && !write_err.load(Ordering::Acquire) {
+        if let Some(reply) = answer_guarded(&shared, &record, &mut guard.tickets) {
+            let mut stream = writer.lock().unwrap_or_else(|poison| poison.into_inner());
+            if !write_err.load(Ordering::Acquire)
+                && rpc::write_record(&mut *stream, &reply).is_err()
+            {
+                let _ = stream.shutdown(Shutdown::Both);
+                write_err.store(true, Ordering::Release);
             }
         }
     }
@@ -544,25 +616,11 @@ fn is_read_only_nfs(record: &[u8]) -> Option<u32> {
     }
 }
 
-fn drain_inflight(inflight: &(Mutex<usize>, Condvar)) {
-    let mut count = inflight
-        .0
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner());
-    while *count > 0 {
-        count = inflight
-            .1
-            .wait(count)
-            .unwrap_or_else(|poison| poison.into_inner());
-    }
-}
-
 fn connection(mut stream: TcpStream, shared: Arc<Shared>) {
     let writer = stream.try_clone().ok().map(|s| Arc::new(Mutex::new(s)));
-    let inflight = Arc::new((Mutex::new(0usize), Condvar::new()));
+    let inflight = Arc::new(Inflight::new());
     let _drain = DrainGuard(&inflight);
     let write_err = Arc::new(AtomicBool::new(false));
-    let mut parallel_window: u8 = 0;
     let mut records = rpc::Records::new();
     loop {
         if write_err.load(Ordering::Acquire) {
@@ -574,49 +632,25 @@ fn connection(mut stream: TcpStream, shared: Arc<Shared>) {
         if shared.stopping.load(Ordering::Acquire) || write_err.load(Ordering::Acquire) {
             break;
         }
-        if let (Some(proc), Some(writer)) = (is_read_only_nfs(&record), writer.as_ref()) {
-            let buffered = records.has_buffered();
-            let active = {
-                *inflight
-                    .0
-                    .lock()
-                    .unwrap_or_else(|poison| poison.into_inner())
-            };
-            let dispatch =
-                matches!(proc, 6 | 16 | 17) || buffered || active > 0 || parallel_window > 0;
-            if buffered || active > 0 {
-                parallel_window = 16;
-            } else {
-                parallel_window = parallel_window.saturating_sub(1);
-            }
+        let read_only = is_read_only_nfs(&record);
+        if let (Some(proc), Some(writer)) = (read_only, writer.as_ref()) {
+            let dispatch = proc == 6
+                || (matches!(proc, 16 | 17) && (records.has_buffered() || inflight.active() > 0));
             if dispatch {
-                {
-                    let mut count = inflight
-                        .0
-                        .lock()
-                        .unwrap_or_else(|poison| poison.into_inner());
-                    while *count >= MAX_INFLIGHT {
-                        count = inflight
-                            .1
-                            .wait(count)
-                            .unwrap_or_else(|poison| poison.into_inner());
-                    }
-                    *count += 1;
-                }
+                let ticket = inflight.acquire();
                 if let Err(job) = shared.workers.submit(Job {
                     shared: shared.clone(),
                     record,
                     writer: writer.clone(),
                     write_err: write_err.clone(),
-                    inflight: inflight.clone(),
+                    inflight: ticket,
                 }) {
                     run_job(job);
                 }
                 continue;
             }
-        } else {
-            drain_inflight(&inflight);
-            parallel_window = 0;
+        } else if read_only.is_none() {
+            inflight.drain();
             if shared.stopping.load(Ordering::Acquire) || write_err.load(Ordering::Acquire) {
                 break;
             }
@@ -630,7 +664,28 @@ fn connection(mut stream: TcpStream, shared: Arc<Shared>) {
         };
         // The single reply attempt, then the release of every ticket it
         // owed, whether or not the reply reached the client.
-        let sent = rpc::write_record(&mut stream, &reply);
+        let sent = if inflight.active() == 0 {
+            if write_err.load(Ordering::Acquire) {
+                drop(guard);
+                break;
+            }
+            rpc::write_record(&mut stream, &reply)
+        } else if let Some(writer) = writer.as_ref() {
+            let mut out = writer.lock().unwrap_or_else(|poison| poison.into_inner());
+            if write_err.load(Ordering::Acquire) {
+                drop(out);
+                drop(guard);
+                break;
+            }
+            let sent = rpc::write_record(&mut *out, &reply);
+            if sent.is_err() {
+                let _ = out.shutdown(Shutdown::Both);
+                write_err.store(true, Ordering::Release);
+            }
+            sent
+        } else {
+            rpc::write_record(&mut stream, &reply)
+        };
         drop(guard);
         if sent.is_err() {
             break;
