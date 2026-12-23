@@ -11,7 +11,7 @@ use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
     str::FromStr,
     sync::{
-        atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering},
         Arc, Mutex, OnceLock,
     },
     time::{Duration, Instant},
@@ -496,11 +496,24 @@ pub(crate) struct Session {
     /// `prepare_mount_writes` or first mount admission so mounts never queue
     /// behind an unrelated publication write in the writer's in-process FIFO.
     pub(crate) admission_peer: Mutex<Option<Arc<Session>>>,
+    /// The publication peers Saves hold now (#342), weakly: each Save owns
+    /// its own through a [`super::publication::PublicationLease`]. Kept so that `close` closes
+    /// them and `diagnostics` counts their work.
+    pub(crate) publication_peers: Arc<Mutex<Vec<std::sync::Weak<Session>>>>,
+    pub(crate) branch_turns: super::publication::BranchTurns,
+    /// Publication peers open now, against
+    /// [`super::publication::PUBLICATION_PEERS`].
+    pub(crate) publication_open: Arc<AtomicUsize>,
+    /// The work of publication peers that closed, for `diagnostics`: a
+    /// Save's peers close with it, and their round trips still count.
+    pub(crate) publication_closed: Arc<Mutex<SqlWork>>,
     /// Deferred #813 transaction-pooler probe `(opened_pid, nonce)` checked
     /// by `open_mount_peer` in its initial `read_backend` query (#274 WS5C).
     pub(crate) pending_pooler_probe: Mutex<Option<(i64, String)>>,
+    pub(crate) publication_idle: super::publication::IdlePeers,
+    pub(crate) publication_reaper: AtomicBool,
     /// Whether `Session::close` has been called, refusing lazy peer creation.
-    pub(crate) closed: AtomicBool,
+    pub(crate) closed: Arc<AtomicBool>,
 }
 
 /// One session advisory key a registered intent holds: the key, and whether
@@ -534,6 +547,28 @@ impl LaneWork {
 }
 
 impl Session {
+    /// Whether parallel peer execution (via #1346 publication peers) is allowed.
+    pub(crate) fn upload_pool_enabled(&self) -> bool {
+        self.writable && !self.closed.load(Ordering::SeqCst)
+    }
+
+    /// True when the main writer connection is currently occupied by another
+    /// in-flight transaction.
+    pub(crate) fn is_writer_busy(&self) -> bool {
+        self.admission.is_busy() || self.state.try_lock().is_err()
+    }
+
+    /// True if this peer session has been quarantined or closed and must not be reused.
+    pub(crate) fn is_quarantined_or_closed(&self) -> bool {
+        if self.closed.load(Ordering::SeqCst) {
+            return true;
+        }
+        self.state
+            .try_lock()
+            .map(|st| st.quarantined || st.client.is_closed())
+            .unwrap_or(true)
+    }
+
     pub(crate) fn connect_diagnostic_admitted(
         selection: &PostgresSelection,
         deadline: Option<Instant>,
@@ -572,8 +607,14 @@ impl Session {
             orphans: Mutex::default(),
             identity: super::reopen::identity(),
             admission_peer: Mutex::new(None),
+            publication_peers: Arc::default(),
+            branch_turns: Default::default(),
+            publication_open: Arc::default(),
+            publication_closed: Arc::default(),
             pending_pooler_probe: Mutex::new(None),
-            closed: AtomicBool::new(false),
+            publication_idle: Arc::default(),
+            publication_reaper: AtomicBool::new(false),
+            closed: Arc::new(AtomicBool::new(false)),
         })
     }
     pub(crate) fn connect(
@@ -620,8 +661,14 @@ impl Session {
             orphans: Mutex::default(),
             identity: super::reopen::identity(),
             admission_peer: Mutex::new(None),
+            publication_peers: Arc::default(),
+            branch_turns: Default::default(),
+            publication_open: Arc::default(),
+            publication_closed: Arc::default(),
             pending_pooler_probe: Mutex::new(None),
-            closed: AtomicBool::new(false),
+            publication_idle: Arc::default(),
+            publication_reaper: AtomicBool::new(false),
+            closed: Arc::new(AtomicBool::new(false)),
         })
     }
 
@@ -767,8 +814,12 @@ impl Session {
     /// Closes this session's admission queue and any lazy mount admission peer.
     pub(crate) fn close(&self) {
         self.closed.store(true, Ordering::SeqCst);
+        self.drain_idle_peers();
         self.admission.close();
         if let Some(peer) = self.mount_session_if_open() {
+            peer.close();
+        }
+        for peer in self.publication_sessions_open() {
             peer.close();
         }
     }
@@ -800,7 +851,7 @@ impl Session {
         if let Some(peer) = self.mount_session_if_open() {
             return Ok(peer);
         }
-        let opened = self.open_mount_peer()?;
+        let opened = self.open_peer(true)?;
         let mut guard = self
             .admission_peer
             .lock()
@@ -821,8 +872,9 @@ impl Session {
         Ok(opened)
     }
 
-    /// One new mount admission peer: its connection and its backend read.
-    fn open_mount_peer(&self) -> Result<Arc<Session>, BackendError> {
+    /// One new writable peer: its connection and its backend read. Only the
+    /// mount peer takes a pending pooler probe (`pooler_probe`).
+    pub(super) fn open_peer(&self, pooler_probe: bool) -> Result<Arc<Session>, BackendError> {
         let started = Instant::now();
         let client = self.connector.connect_ordinary()?;
         let connect_ns = started.elapsed().as_nanos() as u64;
@@ -860,14 +912,26 @@ impl Session {
             orphans: Mutex::default(),
             identity: super::reopen::identity(),
             admission_peer: Mutex::new(None),
+            publication_peers: Arc::default(),
+            branch_turns: Default::default(),
+            publication_open: Arc::default(),
+            publication_closed: Arc::default(),
             pending_pooler_probe: Mutex::new(None),
-            closed: AtomicBool::new(false),
+            publication_idle: Arc::default(),
+            publication_reaper: AtomicBool::new(false),
+            closed: Arc::new(AtomicBool::new(false)),
         });
-        let probe = self
-            .pending_pooler_probe
-            .lock()
-            .map_err(|_| BackendError::Unknown)?
-            .take();
+        let probe = match pooler_probe {
+            true => self
+                .pending_pooler_probe
+                .lock()
+                .map_err(|_| BackendError::Unknown)?
+                .take(),
+            false => None,
+        };
+        if let Some(policy) = self.policy.get() {
+            let _ = peer.policy.set(*policy);
+        }
         {
             let mut state = peer.state.lock().map_err(|_| BackendError::Unknown)?;
             let checked = peer.read_backend_checked(
@@ -899,6 +963,21 @@ impl Session {
         if let Some(peer) = self.mount_session_if_open() {
             work.accumulate(&peer.diagnostics()?);
         }
+        // Under this lock a peer is either still listed (its lease has not
+        // dropped) or its work is in `publication_closed`, never both. The
+        // lock is held across each peer's own diagnostics, which may wait out
+        // a wave that peer is publishing (`run_ordered`); a lease that drops
+        // meanwhile waits too. Nothing under it waits for this lock, so it
+        // only delays. A poisoned lock still holds whole counters.
+        let closed = self
+            .publication_closed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        work.accumulate(&closed);
+        for peer in self.publication_sessions_open() {
+            work.accumulate(&peer.diagnostics()?);
+        }
+        drop(closed);
         Ok(work)
     }
 }

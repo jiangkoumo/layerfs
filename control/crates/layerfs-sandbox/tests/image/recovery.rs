@@ -783,8 +783,7 @@ case "$1" in
 esac
 "#;
     let dbin = standin_dir.join("docker");
-    fs::write(&dbin, script).unwrap();
-    fs::set_permissions(&dbin, fs::Permissions::from_mode(0o755)).unwrap();
+    crate::script::write(&dbin, script, 0o755);
     let json = format!(
         r#"{{"Id":"{id}","RepoTags":["rec/app:1"],"Os":"linux","Architecture":"{}","Size":100,"Config":{{"Env":["A=1"],"WorkingDir":"/srv","User":"app"}}}}"#,
         architecture()
@@ -1889,7 +1888,7 @@ fn sparse_expanded_bytes_are_counted_in_load_capacity_check() {
     );
     fs::write(standin.join("images/cap_sparse_1.json"), &img_json).unwrap();
     let dbin = standin.join("docker");
-    fs::write(
+    crate::script::write(
         &dbin,
         r#"#!/bin/sh
 D="$(dirname "$0")"
@@ -1906,9 +1905,8 @@ case "$1" in
   rm|ps) ;;
 esac
 "#,
-    )
-    .unwrap();
-    fs::set_permissions(&dbin, fs::Permissions::from_mode(0o755)).unwrap();
+        0o755,
+    );
 
     // Mock worker reporting 512 KiB free so initial 64 KiB check passes,
     // then expanded streaming bytes hit Capacity during send().

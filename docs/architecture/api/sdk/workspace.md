@@ -337,15 +337,39 @@ over NFS (macOS `macos-host`) or the kernel does not offer the capability,
 with no fallback, and releases the bind first; a bind it cannot release
 (the Workspace has changes) is `released: false`, and the refusal then names
 the Workspace (`next.workspace`) and a `fix` that ends it with a forced
-`sandbox remove`, since no Workspace handle names an unmounted, unrecorded
+`sandbox remove` (none in the host environment, which `sandbox remove` never
+removes), since no Workspace handle names an unmounted, unrecorded
 Workspace.
+
+**A refused attach.** The daemon's definite refusal of the attach (any
+control code but `Unknown`: the kernel mount failed, as when `fusermount3`
+cannot determine the caller's username; the name's mount point is still
+there; its mount lane is full) leaves the Workspace the call just bound
+never mounted: no kernel mount exists, nothing was written to it and no
+`workspace/<id>.json` records it. The call sends one discarding `Unmount`
+for it on the same connection, which releases the bind and its overlay, and
+answers `Failed` with the daemon's own message and `detail.phase`
+([`machine/mount_failure.rs`](../../../../control/crates/layerfs-workspace/src/machine/mount_failure.rs)):
+a control code is not a call's, so the daemon's `Busy` for a mount point in
+use stays `Failed`. An unmount refused `Missing` at its admission found
+nothing bound (the daemon holds no such Workspace) and answers the same.
+When that unmount is refused otherwise or fails, it is not sent
+again: the Workspace stays bound, and the refusal says so, names it
+(`next.workspace`), reports the release failure (preserving `attempted:
+true` if the unmount's outcome was not settled) and says how the binding
+ends: `layerfs sandbox remove <sandbox> --force` (also as `fix`) in a
+Sandbox; in the host environment, which is never removed, only its daemon's
+exit (it does not end itself while it holds a binding). When the attach's
+outcome is not known (an `Unknown` refusal, a lost reply, custody the
+daemon kept), no unmount is sent: the Workspace stays bound, and the
+refusal says so and names it (`next.workspace`).
 
 | Refusal | When | Next |
 | --- | --- | --- |
 | `Exists` | a Workspace of that name is mounted in the Sandbox | `fix` names `--name` |
 | `InvalidInput` | the Branch is `main`, or its default name is empty or reserved; both or neither of `--sandbox` and `--host`; `--path` or `--allow-other` without `--host`, or a `--path` that is not an existing empty directory the caller owns (each before any effect) | `fix`: `layerfs branch fork <project> <name> main` for `main` |
 | `Capacity` | the Store's daemon in the Sandbox already holds K Workspaces (16 unless `--workspaces` or the machine's setting says otherwise) | a host mount's `fix` raises the host machine's `--workspaces` |
-| `Failed` | the name's mount point is still there: an earlier mount of that name was not released (a forced unmount's leftover; the daemon's attach refuses it before any kernel effect, [`kernel.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/kernel.rs)), and the Workspace stays bound, not attached | mount under another `--name`; a daemon start clears leftover empty points |
+| `Failed` | the daemon refused the attach and the new Workspace, never mounted, was released by one discarding `Unmount` (above), in the daemon's own words: as when the name's mount point is still there (a forced unmount's leftover; refused before any kernel effect, [`kernel.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/kernel.rs)); or the Workspace stays bound instead, when that release was refused or failed or the attach's outcome is not known, which the message says | for a mount point still there, mount under another `--name` (a daemon start clears leftover empty points); when a Workspace stays bound, `next.workspace` names it, and a refused or failed release adds `fix: layerfs sandbox remove <sandbox> --force` in a Sandbox |
 | `Unsupported` | `--host` on Windows or as root, and `--host --writeback` or `--allow-other` on macOS (NFS), each before any effect; `--allow-other` when `/etc/fuse.conf` lacks `user_allow_other` (the daemon's refusal at `attach:allow-other`, before any kernel effect: add the line, then mount again); `--writeback` on a Sandbox that serves its Workspaces over NFS (refused by the caller from the Sandbox's record, before any daemon starts or anything is bound, [`route/send.rs`](../../../../control/crates/layerfs-workspace/src/route/send.rs)), or where the kernel does not offer the writeback cache (the daemon's refusal); a Sandbox of an earlier build (layout 3) | mount without `--writeback`; remove and create an earlier build's Sandbox |
 | `NotFound` | no such Sandbox, project or Branch (the daemon's lookup, [`bind/run.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/bind/run.rs)) | |
 | `Busy` | `--host`, and this host's daemon of the Store runs another build than the daemon beside this CLI and serves Workspaces; nothing is ended ([`route/place.rs`](../../../../control/crates/layerfs-sandbox/src/route/place.rs) `busy`) | next `workspaces` names them; no `fix`: unmount them, or mount with `--force` to close them |
@@ -536,7 +560,7 @@ Node    await layerfs.workspace.commit(workspace, { message, expected, force })
 | Answer | Keys |
 | --- | --- |
 | short | `commit`; when set: `unchanged`, `merged`, `overwritten`, `overwritten_count` |
-| long | `commit, unchanged, merged, overwritten, overwritten_count, outcome, branch, parent, root, message, created_at, merged_from, displaced` |
+| long | `commit, unchanged, merged, overwritten, overwritten_count, outcome, branch, parent, root, message, created_at, merged_from, displaced, timings` |
 | `overwritten[]` short | each a `path` |
 | call | writes one call-log line; MCP `work` |
 
@@ -563,6 +587,34 @@ before the Commit and again inside the publication's own transaction: a head
 that moves after the first check is refused the same way, with nothing
 committed, and is never merged with. `--force --expected C` replaces only
 `C`.
+
+The long form's `timings` says where the Commit's time went
+(layerfs-project#343), in whole microseconds, measured by the daemon that
+made it:
+
+| Key | Holds |
+| --- | --- |
+| `total_us` | the daemon's Commit, without the call's way there and back |
+| `phases` | its steps one after another, each `<step>_us`, such as `capture_us`, `construct_us` and `publish_us`; only the steps that ran, in order. A last `wait_<what>_us` is time waited outside them. `drain_us`, writing back what a `--writeback` mount holds, is the first |
+| `producer` | the thread that reads and chunks changed files: `read_us`, `chunk_us` (chunking, hashing and handing over files built whole; an existing file changed in place is not counted), `queue_wait_us` (the hand-off queue was full) and `answer_wait_us` (waiting for a read the Save thread answers) |
+| `save` | the Save thread: `producer_wait_us` (nothing to save yet), `accept_us`, and inside it and the Save's end `locate_us` (Store lookups), `compress_us` with its part `compress_wait_us` (waiting for an encode worker), `delta_us`, `pack_us` (building groups), `flush_us` (sealing the packs that held-back objects wait for), `publish_us` (sending packs to the Store; where a publication peer sends the last ones, the wait for them is only in the phase that ran it, such as `finish_us`) and `close_us` (sealing the last packs) |
+| `background` | other threads, summed over them: `compress_us` (encode workers), `publish_us` and `publications` (batches sent to the Store behind the Save, `0` where the Store has no publication peer) |
+
+`producer`, `save` and `background` run at the same time and their times
+nest, so they add up to neither each other nor `total_us`; compare the waits
+to see which side held the Commit up. The phase `producer_us` only
+gets the storage handle the Save uses; it is not the `producer` thread. When the Branch's head moved
+again while the Commit waited to publish, `background` and `save` are those
+of the last small merge step, except `producer_wait_us` and `accept_us`. The three are null when nothing was saved,
+and `timings` is null when the daemon's timing did not fit beside its
+answer, or when a worker of an earlier build ran the call. A refused Commit has no `timings`.
+
+Asking for the long form traces the Commit. What is committed is the same,
+but it takes longer, about 9 ms more on a one-file Commit and a tenth more on
+1,500 new files, and the daemon also writes the observation, about 22 KB, to
+its log, which is never rotated
+([Observed calls](../../engine/daemon/README.md)). Ask for it to see where a
+Commit's time goes, not on every Commit. The short form is not traced.
 
 | Refusal | When |
 | --- | --- |

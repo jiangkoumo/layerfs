@@ -1,6 +1,7 @@
 //! Locator caching, batched metadata acquisition and complete-pack integrity.
 
 use super::{super::Diagnostics, locator_cache::LocatorCache};
+use crate::save::select::counters::PortWait;
 use crate::{
     error::{StorageError, StorageResult},
     location::{ObjectLocation, PackDomain, PackInfo, SignatureRow, Source},
@@ -14,6 +15,8 @@ use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     sync::Arc,
 };
+
+mod dense;
 
 /// Pack bodies the Saves of this handle published, newest last, so a later
 /// Save's own reads and the readers that continue a Save
@@ -49,7 +52,7 @@ impl Published {
             }
         }
     }
-    fn get(&self, id: i64) -> Option<&(PackInfo, Arc<Vec<u8>>)> {
+    pub(super) fn get(&self, id: i64) -> Option<&(PackInfo, Arc<Vec<u8>>)> {
         self.bodies.iter().find(|(info, _)| info.pack_id == id)
     }
     fn insert(&mut self, info: PackInfo, body: Arc<Vec<u8>>) {
@@ -105,7 +108,7 @@ pub(crate) struct Fetch {
     pub(super) published: RefCell<Published>,
     /// A Save's last publication held for its caller's transaction
     /// (`held.rs`), served to every read before the caches and the Store.
-    pub(super) held: RefCell<Option<super::held::Held>>,
+    pub(super) held: RefCell<Vec<(u64, super::held::Held)>>,
     /// Set while a Save, or a reader that continues one, reads.
     pub(super) serve_published: Cell<bool>,
     /// Set only during a remote Save's canonical reads.
@@ -114,6 +117,21 @@ pub(crate) struct Fetch {
     pub(super) paired_inode_values: Cell<bool>,
     pub(super) captured_locators: RefCell<Option<super::super::LocatorMode>>,
     counters: Cell<Diagnostics>,
+    /// Store calls waited on (`waits.rs`, #414).
+    pub(super) waits: Cell<crate::save::PortWaits>,
+    /// The rows this handle's open Save published (`window.rs`, #414).
+    pub(super) window: RefCell<super::window::Window>,
+    /// The ring's locators for the open Save (`ring.rs`, #414).
+    pub(super) ring: RefCell<super::ring::Ring>,
+    /// The packs the open Save published, kept (`own_packs.rs`, #414).
+    pub(super) own: RefCell<super::own_packs::OwnPacks>,
+    /// Where a Save spills the packs it drops from memory, when the handle
+    /// has a local spill folder (#414).
+    pub(crate) spills: Option<Arc<dyn crate::port::PackSpills>>,
+    /// The step whose locates are counted now (#414).
+    pub(super) site: Cell<crate::save::select::counters::LocateSite>,
+    /// Locate statements and ids by site, cumulative for the handle.
+    pub(super) sites: Cell<crate::save::LocateSites>,
     /// Chain hints from chain locates (#758).
     pub(super) hints: RefCell<super::hints::Hints>,
     /// The handle's chain depth bounds, once its policy is read.
@@ -140,29 +158,6 @@ impl Fetch {
         }
     }
 
-    /// Gives non-lost FULL files just admitted to the similarity ring one
-    /// extra clock pass without retaining new entries or private locators.
-    pub(crate) fn keep_captured_ring_winners(
-        &self,
-        batch: &crate::port::Publication,
-        lost: &BTreeSet<ObjectId>,
-    ) {
-        let cache = self.locators.borrow();
-        if !cache.keeps_ring_winners() || batch.signatures.is_empty() {
-            return;
-        }
-        let indexed: BTreeSet<_> = batch.signatures.iter().map(|row| row.object_id).collect();
-        for row in &batch.objects {
-            if row.role == layerfs_content::ObjectRole::WholeFile
-                && row.base.is_none()
-                && indexed.contains(&row.object_id)
-                && !lost.contains(&row.object_id)
-            {
-                cache.keep_ring_winner(*row);
-            }
-        }
-    }
-
     pub(crate) fn new(metadata: Arc<dyn PackPersistence>) -> Self {
         Self {
             metadata,
@@ -171,12 +166,19 @@ impl Fetch {
             descriptors: RefCell::new(BTreeMap::new()),
             signatures: RefCell::new(None),
             published: RefCell::new(Published::default()),
-            held: RefCell::new(None),
+            held: RefCell::new(Vec::new()),
             serve_published: Cell::new(false),
             compact_inode_packs: Cell::new(false),
             paired_inode_values: Cell::new(false),
             captured_locators: RefCell::new(None),
             counters: Cell::new(Diagnostics::default()),
+            window: RefCell::default(),
+            ring: RefCell::default(),
+            own: RefCell::default(),
+            spills: None,
+            waits: Cell::default(),
+            site: Cell::new(crate::save::select::counters::LocateSite::Other),
+            sites: Cell::default(),
             hints: RefCell::default(),
             capacities: Cell::new(None),
             strict_hints: Cell::new(false),
@@ -201,6 +203,7 @@ impl Fetch {
         for id in ids {
             cache.remove(id);
             absent.remove(id);
+            self.window_forget(id);
         }
     }
     /// After an acknowledged publication: the locations this Save won are
@@ -208,11 +211,14 @@ impl Fetch {
     /// ones were invalidated by the caller and are located again. Its
     /// metadata pack bodies are kept for its own later reads. A remote
     /// captured Save may also keep payload packs with acknowledged winners.
+    /// `ring_packs` names the packs holding a FULL file the Save admitted
+    /// to the similarity ring (`State::settle`).
     pub(crate) fn published(
         &self,
         batch: &crate::port::Publication,
         lost: &BTreeSet<ObjectId>,
         keep_payloads: bool,
+        ring_packs: &BTreeSet<i64>,
     ) -> StorageResult<()> {
         let infos: BTreeMap<i64, PackInfo> = batch
             .packs
@@ -226,9 +232,11 @@ impl Fetch {
             let Some(pack) = infos
                 .get(&row.pack_id)
                 .copied()
+                .or_else(|| self.published_pack(batch, row.pack_id))
                 .filter(|_| !lost.contains(&id))
             else {
                 self.locators.borrow_mut().remove(&id);
+                self.window_forget(&id);
                 continue;
             };
             check_info(pack)?;
@@ -237,9 +245,10 @@ impl Fetch {
                 winner_packs.insert(pack.pack_id);
             }
             let location = *row;
-            self.keep_locator(crate::location::LocatedObject { location, pack }, false);
+            self.keep_published(crate::location::LocatedObject { location, pack });
         }
         self.published_directories(&batch.packs);
+        self.keep_own_packs(batch, ring_packs)?;
         let mut published = self.published.borrow_mut();
         for pack in &batch.packs {
             let info = pack.info();
@@ -251,6 +260,22 @@ impl Fetch {
             published.value(row.ordinal, row.value);
         }
         Ok(())
+    }
+    /// The descriptor of pack `id`, which `batch` carries or, when a wave
+    /// split over several publications, an earlier one of them carried
+    /// with its first member (#1382): kept since by [`Self::remember_pack`].
+    /// None if that cache was cleared since; the row is then located again.
+    pub(crate) fn published_pack(
+        &self,
+        batch: &crate::port::Publication,
+        id: i64,
+    ) -> Option<PackInfo> {
+        batch
+            .packs
+            .iter()
+            .map(|pack| pack.info())
+            .find(|info| info.pack_id == id)
+            .or_else(|| self.descriptors.borrow().get(&id).copied())
     }
     /// Forgets every published body and value, and a held publication: a
     /// Save on this handle did not finish.
@@ -289,23 +314,6 @@ impl Fetch {
     pub(crate) fn binding_pages(&self) -> Restore<'_> {
         Restore(&self.bind_pages, self.bind_pages.replace(true))
     }
-    /// A body a Save of this handle published, to a Save or a reader that
-    /// continues one, validated as a fetched one would be.
-    /// A held body (`held.rs`) is served to every read.
-    pub(super) fn published_body(&self, id: i64) -> StorageResult<Option<(PackInfo, Vec<u8>)>> {
-        let found = match self.held_body(id) {
-            Some(held) => Some(held),
-            None if self.serve_published.get() => self.published.borrow().get(id).cloned(),
-            None => None,
-        };
-        let Some((info, body)) = found else {
-            return Ok(None);
-        };
-        validate_frame(info, &body)?;
-        self.remember_pack(info)?;
-        self.note(|c| c.pack_hits += 1);
-        Ok(Some((info, body.as_ref().clone())))
-    }
     pub(crate) fn invalidate_signatures(&self) {
         *self.signatures.borrow_mut() = None;
     }
@@ -343,10 +351,12 @@ impl Fetch {
         }
         cache.insert_as(row.location.object_id, row, hinted);
     }
-    /// Whether [`Self::published_body`] would serve pack `id`.
+    /// Whether [`Self::published_body`] would serve pack `id` from memory
+    /// (a spilled pack is not counted: see `Fetch::own_ids`).
     pub(super) fn published_has(&self, id: i64) -> bool {
         self.held_body(id).is_some()
-            || self.serve_published.get() && self.published.borrow().get(id).is_some()
+            || self.serve_published.get()
+                && (self.published.borrow().get(id).is_some() || self.own_holds(id))
     }
     pub(crate) fn locate(&self, ids: &[ObjectId]) -> StorageResult<()> {
         self.locate_inner(ids, None, false)
@@ -387,7 +397,9 @@ impl Fetch {
             }
         }
         // Held locations answer as the Store will once they are published.
-        let held = self.held_locations(&mut missing);
+        let mut held = self.held_locations(&mut missing);
+        // So do the rows this Save published (#414).
+        self.window_locations(&mut missing, &mut held);
         let missing: Vec<_> = missing.into_iter().collect();
         // The whole demand is protected from eviction, searched sorted.
         let mut protected = Vec::new();
@@ -420,30 +432,43 @@ impl Fetch {
             if let Some((kept, closure)) = self.retained_locators(page) {
                 (rows, chains) = (kept, closure);
             } else if let Some(packs) = packs.as_deref().filter(|_| all_domains || page.len() > 1) {
-                self.note(|c| c.locate += 1);
+                self.note_locate(page.len());
                 let published = self.published.borrow();
+                // The Store packs `published_has` serves (published metadata
+                // bodies and kept own packs) are named resident: the Store
+                // sends none of them, and `admit_joined_packs` refuses one.
+                // Held bodies are not in the Store yet; no row names them.
+                let own = match self.serve_published.get() {
+                    true => self.own_ids(),
+                    false => Vec::new(),
+                };
                 let resident: Vec<_> = packs
                     .resident_ids()
                     .chain(published.bodies.iter().map(|(info, _)| info.pack_id))
+                    .chain(own)
                     .collect::<BTreeSet<_>>()
                     .into_iter()
                     .collect();
                 if all_domains {
-                    self.metadata.locate_chains_with_all_packs(
-                        page,
-                        &resident,
-                        &mut rows,
-                        &mut chains,
-                        &mut bodies,
-                    )?;
+                    self.waited(PortWait::Locate, || {
+                        self.metadata.locate_chains_with_all_packs(
+                            page,
+                            &resident,
+                            &mut rows,
+                            &mut chains,
+                            &mut bodies,
+                        )
+                    })?;
                 } else {
-                    self.metadata.locate_chains_with_packs(
-                        page,
-                        &resident,
-                        &mut rows,
-                        &mut chains,
-                        &mut bodies,
-                    )?;
+                    self.waited(PortWait::Locate, || {
+                        self.metadata.locate_chains_with_packs(
+                            page,
+                            &resident,
+                            &mut rows,
+                            &mut chains,
+                            &mut bodies,
+                        )
+                    })?;
                 }
                 if bodies
                     .iter()
@@ -455,7 +480,7 @@ impl Fetch {
                 }
                 self.note(|c| c.joined_pack_locates += 1);
             } else {
-                self.note(|c| c.locate += 1);
+                self.note_locate(page.len());
                 self.locate_page(page, &mut rows, &mut chains)?;
             }
             if rows.len() > page.len() {
@@ -508,12 +533,16 @@ impl Fetch {
                         .max(cache.bookkeeping_bytes() as u64);
                 });
             }
+            let marks = match self.window.borrow().open {
+                true => crate::policy::SAVE_ABSENT_MARKS,
+                false => READ_OBJECT_LIMIT,
+            };
             let mut absent = self.absent.borrow_mut();
             let absent_ids = page
                 .iter()
                 .filter(|id| !seen.contains_key(id) && self.unpacked(**id).is_none());
             for id in absent_ids {
-                if absent.len() >= READ_OBJECT_LIMIT {
+                if absent.len() >= marks {
                     absent.clear();
                 }
                 absent.insert(*id);
@@ -597,7 +626,8 @@ impl Fetch {
             c.read_packs += 1;
             c.pack_misses += ids.len() as u64;
         });
-        self.metadata.read_packs(ids, &mut rows)?;
+        self.note_pack_read(ids);
+        self.waited(PortWait::Pack, || self.metadata.read_packs(ids, &mut rows))?;
         let bytes: usize = rows.iter().map(|row| row.body().len()).sum();
         if rows.len() != ids.len()
             || bytes > DEPENDENCY_PACK_CACHE_BYTES
@@ -614,6 +644,7 @@ impl Fetch {
             validate_frame(info, &body)?;
             self.remember_pack(info)?;
             self.note(|c| c.pack_read_bytes += body.len() as u64);
+            self.keep_read_pack(info, &body)?;
             packs.insert(info.pack_id, body)?;
         }
         Ok(())
@@ -663,74 +694,24 @@ impl Fetch {
         packs.reserve(&cohort)?;
         self.metadata_packs(&wanted, packs)
     }
-    /// Batches >=2 densely demanded uncached packs into one `read_packs` call.
-    pub(crate) fn dense_whole_packs(
-        &self,
-        cohort: &[ObjectLocation],
-        packs: &mut crate::encoding::PackCache,
-    ) -> StorageResult<()> {
-        if self.metadata.whole_pack_bytes() > crate::port::PACK_READ_PREFIX_BYTES {
-            return Ok(());
-        }
-        let mut per_pack: BTreeMap<i64, usize> = BTreeMap::new();
-        let mut seen_records: BTreeSet<(i64, usize, usize)> = BTreeSet::new();
-        for row in cohort {
-            if seen_records.insert((row.pack_id, row.group_number, row.record_number)) {
-                let entry = per_pack.entry(row.pack_id).or_insert(0);
-                *entry = entry.saturating_add(row.canonical_length);
-            }
-        }
-        if per_pack.len() < 2 {
-            return Ok(());
-        }
-        let mut reserved = Vec::new();
-        let mut wanted = Vec::new();
-        let mut bytes = 0usize;
-        {
-            let descriptors = self.descriptors.borrow();
-            for (id, demand_bytes) in per_pack {
-                let Some(info) = descriptors.get(&id) else {
-                    continue;
-                };
-                if info.length > crate::policy::PACK_LIMIT
-                    || demand_bytes < info.length.div_ceil(2)
-                    || bytes + info.length > DEPENDENCY_PACK_CACHE_BYTES
-                {
-                    continue;
-                }
-                if packs.has_any_entry(id) {
-                    if packs.contains_key(&id) {
-                        bytes += info.length;
-                        reserved.push((id, info.length));
-                    }
-                    continue;
-                }
-                bytes += info.length;
-                reserved.push((id, info.length));
-                wanted.push(id);
-            }
-        }
-        if wanted.len() < 2 || bytes < crate::policy::PACK_LIMIT {
-            return Ok(());
-        }
-        packs.reserve(&reserved)?;
-        self.metadata_packs(&wanted, packs)
-    }
-    fn payload(&self, info: PackInfo) -> StorageResult<Vec<u8>> {
+    fn payload(&self, info: PackInfo) -> StorageResult<Arc<Vec<u8>>> {
         if let Some((held, body)) = self.held_body(info.pack_id) {
             if held != info {
                 return Err(StorageError::Integrity("payload descriptor"));
             }
             validate_frame(info, &body)?;
             self.note(|c| c.pack_hits += 1);
-            return Ok(body.as_ref().clone());
+            return Ok(body);
         }
         self.note(|c| {
             c.payload_reads += 1;
             c.pack_misses += 1;
         });
+        self.note_pack_read(&[info.pack_id]);
         let mut rows = Vec::new();
-        self.metadata.read_packs(&[info.pack_id], &mut rows)?;
+        self.waited(PortWait::Pack, || {
+            self.metadata.read_packs(&[info.pack_id], &mut rows)
+        })?;
         let row = rows
             .pop()
             .filter(|row| rows.is_empty() && row.info() == info)
@@ -738,7 +719,7 @@ impl Fetch {
         let (_, body) = row.into_parts();
         self.note(|c| c.payload_read_bytes += body.len() as u64);
         validate_frame(info, &body)?;
-        Ok(body)
+        Ok(Arc::new(body))
     }
     /// A whole pack a reply returned: refused as `reason` unless it is the
     /// one asked for (`bound`), else its descriptor is kept and its frame
@@ -757,7 +738,7 @@ impl Fetch {
         validate_frame(info, &body)?;
         Ok(crate::encoding::PackAcquisition::Whole {
             info: Some(info),
-            body,
+            body: Arc::new(body),
         })
     }
 }
@@ -779,7 +760,7 @@ impl Source for Fetch {
         let info = self.descriptors.borrow().get(&id).copied();
         if let Some(info) = info {
             if info.domain == PackDomain::Payload {
-                return self.payload(info);
+                return self.payload(info).map(super::held::owned);
             }
         } else {
             return Err(StorageError::Integrity("pack descriptor missing"));
@@ -788,6 +769,7 @@ impl Source for Fetch {
         self.metadata_packs(&[id], &mut packs)?;
         packs
             .remove(&id)
+            .map(super::held::owned)
             .ok_or(StorageError::Integrity("metadata pack missing"))
     }
     fn validate_cached_pack(&self, info: PackInfo) -> StorageResult<()> {
@@ -809,13 +791,16 @@ impl Source for Fetch {
             c.read_pack_selections += 1;
             c.pack_misses += 1;
         });
+        self.note_pack_read(&[id]);
         let mut plan = super::units::GroupPlan::new(
             id,
             groups,
             whole_for_reuse,
             self.metadata.whole_pack_bytes(),
         );
-        let reply = self.metadata.read_scoped_pack(id, &mut plan);
+        let reply = self.waited(PortWait::Pack, || {
+            self.metadata.read_scoped_pack(id, &mut plan)
+        });
         if let Some(error) = plan.error {
             return Err(error);
         }
@@ -845,6 +830,9 @@ impl Source for Fetch {
                 let length = body.len() as u64;
                 let whole =
                     self.whole_reply(info.pack_id == id, "selected whole binding", info, body)?;
+                if let crate::encoding::PackAcquisition::Whole { body, .. } = &whole {
+                    self.keep_read_pack(info, body)?;
+                }
                 self.note(|c| {
                     c.whole_selected += 1;
                     match plan.whole_reason {

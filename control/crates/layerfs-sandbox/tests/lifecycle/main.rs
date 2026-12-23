@@ -8,6 +8,8 @@ mod host_daemon;
 mod installed_repair;
 mod machine_close;
 mod place_evidence;
+#[path = "../support/script.rs"]
+mod script;
 mod settle_beside;
 mod sha256_streaming;
 mod uncertain_failure;

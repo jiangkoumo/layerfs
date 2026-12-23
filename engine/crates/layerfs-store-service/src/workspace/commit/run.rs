@@ -207,10 +207,7 @@ impl BoundWorkspace {
                 && state.captured.is_none()
                 && state.consolidating.is_none()
                 && state.base_root == local.to_bytes()
-                && self
-                    .pending_conflicts()
-                    .map_err(CommitError::Workspace)?
-                    .is_none()
+                && !self.has_pending_merge().map_err(CommitError::Workspace)?
             {
                 let current = phase(timing, "uptodate.head", || {
                     self.store
@@ -839,6 +836,11 @@ impl BoundWorkspace {
             }
             return Err(self.settle_failure(retained));
         }
+        let save = producer.as_ref().and_then(|storage| {
+            let history = storage.save_work();
+            let last = history.completed.checked_sub(1)?;
+            Some(history.recent[(last % 4) as usize])
+        });
         if let Some(storage) = producer {
             self.producer.keep(storage);
         }
@@ -847,6 +849,7 @@ impl BoundWorkspace {
             merge,
             saved: retained.saved.expect("known Save"),
             storage: retained.storage.expect("producer observations"),
+            save,
             capture: retained.capture,
             namespace: None,
             replaced,

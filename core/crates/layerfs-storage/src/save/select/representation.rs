@@ -13,6 +13,7 @@ use crate::{
     location::Source,
     pack::{assemble, layout::PackLane},
     policy::{GROUP_CANONICAL_BYTES_LIMIT, GROUP_TARGET},
+    save::select::counters::LocateSite,
 };
 use layerfs_content::{FinalizedObject, ObjectId, ObjectRole};
 impl State<'_> {
@@ -24,11 +25,11 @@ impl State<'_> {
         &mut self,
         object: &FinalizedObject,
         base: Option<ObjectId>,
-        mut precomputed_full: Option<(StorageResult<EncodedRecord>, SaveProfile)>,
     ) -> StorageResult<()> {
+        let storage = self.storage;
+        let site = storage.source.locate_site(LocateSite::Reference);
         for reference in object.references() {
-            if !self.packer.pending(*reference)
-                && self.packer.location(*reference).is_none()
+            if !self.packer.holds(*reference)
                 && self
                     .storage
                     .source
@@ -41,13 +42,14 @@ impl State<'_> {
                 });
             }
         }
+        drop(site);
         let mut advisory: Vec<ObjectId> = object.predecessors().ids().collect();
         let declared = advisory.len();
         advisory.extend(base);
         self.packer
             .flush_if_contains(&advisory, &mut self.next_pack, self.pack_end)?;
         let mut physical_candidates = advisory.clone();
-        let mut full = None;
+        let mut full = self.take_ahead(object.id())?;
         let mut ring_lost = false;
         let sig = if PackLane::for_role(object.role()) == PackLane::WholeFile {
             let sig = signature(raw_payload(object.canonical(), object.role())?);
@@ -64,14 +66,9 @@ impl State<'_> {
             // base, so the proposal is dropped instead of publishing one wave
             // per similar file (layerfs-project #67). The FULL record is
             // prepared once and handed to selection.
-            if proposed
-                .is_some_and(|id| self.packer.pending(id) || self.packer.location(id).is_some())
-            {
-                let record = match precomputed_full.take() {
-                    Some((res, profile)) => {
-                        self.profile.accumulate(profile);
-                        res?
-                    }
+            if proposed.is_some_and(|id| self.packer.holds(id)) {
+                let record = match full.take() {
+                    Some(record) => record,
                     None => prepare_full(
                         object.canonical(),
                         object.role(),
@@ -112,7 +109,26 @@ impl State<'_> {
                 &mut self.next_pack,
                 self.pack_end,
             )?;
-            if let Some(id) = proposed {
+            // A proposal the packer holds is answered from it, and from the
+            // Store only once this Save published it (#414): locating it now
+            // would find nothing.
+            if let Some(id) = proposed.filter(|id| !self.packer.holds(*id)) {
+                // The ring locators answer it; the ring's entries of earlier
+                // Saves are located once, together, once enough proposals
+                // missed to pay for it (`Fetch::ring_fill_due`).
+                if storage.source.ring_needs_fill(&id) {
+                    let earlier: Vec<_> = self
+                        .candidates
+                        .earlier_entries()
+                        .into_iter()
+                        .filter(|id| !self.packer.holds(*id))
+                        .collect();
+                    if storage.source.ring_fill_due(earlier.len()) {
+                        let _site = storage.source.locate_site(LocateSite::Ring);
+                        storage.source.fill_ring(&earlier)?;
+                    }
+                }
+                let _site = storage.source.locate_site(LocateSite::Proposal);
                 self.storage.source.locate(&[id])?;
             }
             Some(sig)
@@ -121,19 +137,15 @@ impl State<'_> {
         };
         // A pending base must have an acknowledged first-wins representation
         // before selection charges its chain cost. A concurrent winner may carry
-        // a deeper PREFIX chain than this producer's private FULL copy.
+        // a deeper PREFIX chain than this producer's private FULL copy. A
+        // captured wave is only sent here, so the waves in flight land first.
         if physical_candidates
             .iter()
             .any(|id| self.packer.location(*id).is_some())
         {
             self.flush_signatures()?;
             self.register_ready(false)?;
-        }
-        if full.is_none() {
-            if let Some((res, profile)) = precomputed_full.take() {
-                self.profile.accumulate(profile);
-                full = Some(res?);
-            }
+            self.land()?;
         }
         let view = WaveSource {
             fetch: &self.storage.source,
@@ -142,6 +154,7 @@ impl State<'_> {
             values: &self.values,
         };
         let capacities = self.storage.capacities();
+        let site = storage.source.locate_site(LocateSite::Selection);
         let mut input = SelectInput {
             connection: &view,
             capacities: &capacities,
@@ -171,6 +184,7 @@ impl State<'_> {
                 ring_lost,
             )?
         };
+        drop(site);
         let lane = record.lane;
         // A whole-file object stored FULL may be the next similar file's ring
         // proposal while it is still unpublished; its bytes are kept for that
@@ -187,7 +201,7 @@ impl State<'_> {
                 actual: body as u64,
             });
         }
-        let group = &self.packer.groups[lane.index()];
+        let group = self.packer.group(lane);
         let occupied = !group.records.is_empty();
         if occupied
             && (lane == PackLane::Singleton
@@ -209,17 +223,17 @@ impl State<'_> {
         references.extend(record.base);
         references.sort_unstable();
         references.dedup();
-        let group = &mut self.packer.groups[lane.index()];
-        group.payload += record.record.len();
-        group.canonical += object.canonical_len();
-        group.records.push(record.record);
-        group.members.push(Member {
-            id: object.id(),
-            role: object.role(),
-            length: object.canonical_len(),
-            references,
-            base: record.base,
-        });
+        self.packer.push(
+            lane,
+            record.record,
+            Member {
+                id: object.id(),
+                role: object.role(),
+                length: object.canonical_len(),
+                references,
+                base: record.base,
+            },
+        )?;
         if lane == PackLane::Singleton {
             self.packer.seal(
                 lane,
@@ -289,11 +303,7 @@ impl State<'_> {
         role: ObjectRole,
         advisory: &[ObjectId],
     ) -> StorageResult<bool> {
-        if advisory.is_empty()
-            || advisory
-                .iter()
-                .any(|id| self.packer.pending(*id) || self.packer.location(*id).is_some())
-        {
+        if advisory.is_empty() || advisory.iter().any(|id| self.packer.holds(*id)) {
             return Ok(false);
         }
         let view = WaveSource {

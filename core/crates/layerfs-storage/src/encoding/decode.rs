@@ -135,7 +135,7 @@ pub(crate) fn decode_independent_record(
     location: &ObjectLocation,
     capacities: &StorageCapacities,
     workspace: &mut Option<DecompressionWorkspace>,
-) -> StorageResult<Option<Vec<u8>>> {
+) -> StorageResult<Option<layerfs_content::VerifiedObject>> {
     let canonical_length = location.canonical_length;
     if canonical_length == 0 || canonical_length > CANONICAL_LIMIT {
         return Ok(None);
@@ -184,10 +184,11 @@ pub(crate) fn decode_independent_record(
     if canonical.len() != canonical_length {
         return Err(StorageError::Integrity("independent record length"));
     }
-    if layerfs_content::ObjectId::for_bytes(&canonical) != location.object_id {
+    let verified = layerfs_content::VerifiedObject::hash(canonical);
+    if verified.id() != location.object_id {
         return Err(StorageError::Integrity("dependency identity"));
     }
-    Ok(Some(canonical))
+    Ok(Some(verified))
 }
 
 pub(crate) fn decode_selected_group(

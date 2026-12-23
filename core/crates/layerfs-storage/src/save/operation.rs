@@ -24,9 +24,12 @@ impl<'a> Save<'a> {
         let _work = storage.work.span(super::Stage::Begin);
         // The bodies and values earlier Saves on this handle published stay
         // (bounded) for this Save's reads (#768).
+        let state = State::new(storage)?;
+        // The rows its publications win are kept for its own demands (#414).
+        storage.source.open_window();
         Ok(Self {
             work_start,
-            state: RefCell::new(State::new(storage)?),
+            state: RefCell::new(state),
             terminal: Cell::new(false),
             join_metadata_reads: false,
             captured: Cell::new(false),
@@ -140,7 +143,7 @@ impl<'a> Save<'a> {
                 && self.join_metadata_reads
                 && storage.source.metadata.batched_chain_reads(),
         );
-        let objects = state.pending.drain();
+        let objects = state.pending.drain_finish_tail();
         // The last wave is published below, with the sealed tail. Objects
         // held for a base of this Save (#810) are selected before it, after
         // one publication of those bases.
@@ -175,7 +178,14 @@ impl<'a> Save<'a> {
         }
         state.flush_signatures()?;
         drop(closing);
-        state.register_ready(hold)
+        let held = state.register_ready(hold)?;
+        // Nothing stays in flight past the finish: its caller may take the
+        // lane next, which the peer's publication would wait for.
+        state.land()?;
+        // An idle handle holds only its own connection (#342): this Save's
+        // peers close; no other Save's are touched.
+        state.peers.fill(None);
+        Ok(held)
     }
     /// After every batch was acknowledged: the unused pack ids and the kept
     /// ordinal prefix stay with the handle (#768).
@@ -185,6 +195,33 @@ impl<'a> Save<'a> {
         state.outcome.pool = state.pool_stats;
         state.outcome.delta = state.delta;
         state.profile.group_ns += state.packer.group_ns;
+        let locates = state
+            .storage
+            .source
+            .locate_sites()
+            .since(state.locates_start);
+        let waits = state.storage.source.port_waits().since(state.waits_start);
+        let (window_hits, window_peak_bytes) = state.storage.source.close_window(true);
+        let (ring_hits, ring_filled, ring_peak_bytes) = state.storage.source.close_ring();
+        let own = state.storage.source.close_own_packs();
+        let (lookups, steps) = (state.packer.lookups.get(), state.packer.steps.get());
+        let object_bound_waves = state.pending.object_bound_waves;
+        let byte_bound_waves = state.pending.byte_bound_waves;
+        let finish_tail_waves = state.pending.finish_tail_waves;
+        let index = &mut state.profile.index;
+        index.locates = locates;
+        index.waits = waits;
+        index.packer_lookups += lookups;
+        index.packer_steps += steps;
+        index.window_hits += window_hits;
+        index.window_peak_bytes = window_peak_bytes;
+        index.ring_hits += ring_hits;
+        index.ring_filled += ring_filled;
+        index.ring_peak_bytes = ring_peak_bytes;
+        index.own = own;
+        index.object_bound_waves = object_bound_waves;
+        index.byte_bound_waves = byte_bound_waves;
+        index.finish_tail_waves = finish_tail_waves;
         state.storage.work.close(self.work_start, state.profile);
         self.finished.set(true);
         state.outcome
@@ -224,6 +261,16 @@ impl Drop for Save<'_> {
             let state = self.state.get_mut();
             state.candidates.invalidate();
             state.storage.source.invalidate_signatures();
+            // Waves still in flight end first. Only an unknown outcome makes
+            // the writes uncertain: a refused wave (one cancelled after an
+            // earlier wave failed, too) wrote nothing.
+            while let Some(mut flight) = state.in_flight.pop_front() {
+                if flight.wait() == Err(crate::port::PersistenceError::Uncertain) {
+                    state.write_uncertain = true;
+                }
+                state.storage.source.release_held_one(flight.key);
+            }
+            state.peers.fill(None);
             // A Save that failed, refused or never finished keeps no
             // published bodies or values for the next (#768). Unless one of
             // its writes ended uncertain, its unused ids (from the first it
@@ -231,6 +278,9 @@ impl Drop for Save<'_> {
             // or its owner returns the ordinals before an orderly drop.
             state.storage.kept.set(state.unused_rest());
             state.storage.source.forget_published();
+            state.storage.source.close_window(false);
+            state.storage.source.close_ring();
+            state.storage.source.close_own_packs();
         }
     }
 }

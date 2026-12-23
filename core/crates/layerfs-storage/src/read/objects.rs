@@ -14,7 +14,7 @@ use crate::{
     policy::{StorageCapacities, READ_CANONICAL_BYTES_LIMIT},
     port::PersistenceError,
 };
-use layerfs_content::ObjectId;
+use layerfs_content::{ObjectId, VerifiedObject};
 use std::{
     collections::BTreeSet,
     ops::{Deref, DerefMut},
@@ -91,7 +91,7 @@ impl ReadState {
         capacities: &StorageCapacities,
         ids: &[ObjectId],
         budget: usize,
-    ) -> StorageResult<Vec<Vec<u8>>> {
+    ) -> StorageResult<Vec<VerifiedObject>> {
         // A caller's budget is checked here, before any fetch (#272).
         let limit = budget.min(READ_CANONICAL_BYTES_LIMIT);
         if ids.len() > capacities.read_objects {
@@ -132,7 +132,7 @@ impl ReadState {
             let row = roots[*position];
             (row.pack_id, row.group_number, row.record_number)
         });
-        let mut out = vec![Vec::new(); ids.len()];
+        let mut out: Vec<Option<VerifiedObject>> = vec![None; ids.len()];
         let sorted: Vec<_> = order.iter().map(|p| roots[*p]).collect();
         // A demand whose packs pass the pack cache's bound is served one
         // cohort of packs at a time, each within the bound, so a pack it
@@ -194,29 +194,28 @@ impl ReadState {
                         .clamp(2, 6)
                         .min(tasks.len() / 4)
                         .max(1);
-                    let mut decoded: Vec<Option<Vec<u8>>> = vec![None; tasks.len()];
+                    let mut decoded: Vec<Option<layerfs_content::VerifiedObject>> =
+                        vec![None; tasks.len()];
                     let chunk_size = tasks.len().div_ceil(workers);
-                    let decode_slice =
-                        |t_slice: &[(
-                            usize,
-                            usize,
-                            crate::location::ObjectLocation,
-                            crate::encoding::GroupSlice<'_>,
-                        )],
-                         o_slice: &mut [Option<Vec<u8>>]| {
-                            let mut ws = None;
-                            for ((_, _, root, selected), slot) in
-                                t_slice.iter().zip(o_slice.iter_mut())
-                            {
-                                if let Ok(Some(canonical)) =
-                                    crate::encoding::decode_independent_record(
-                                        *selected, root, capacities, &mut ws,
-                                    )
-                                {
-                                    *slot = Some(canonical);
-                                }
+                    let decode_slice = |t_slice: &[(
+                        usize,
+                        usize,
+                        crate::location::ObjectLocation,
+                        crate::encoding::GroupSlice<'_>,
+                    )],
+                                        o_slice: &mut [Option<
+                        layerfs_content::VerifiedObject,
+                    >]| {
+                        let mut ws = None;
+                        for ((_, _, root, selected), slot) in t_slice.iter().zip(o_slice.iter_mut())
+                        {
+                            if let Ok(Some(canonical)) = crate::encoding::decode_independent_record(
+                                *selected, root, capacities, &mut ws,
+                            ) {
+                                *slot = Some(canonical);
                             }
-                        };
+                        }
+                    };
                     std::thread::scope(|scope| -> StorageResult<()> {
                         let mut slices =
                             tasks.chunks(chunk_size).zip(decoded.chunks_mut(chunk_size));
@@ -236,7 +235,7 @@ impl ReadState {
                         tasks.into_iter().zip(decoded.into_iter())
                     {
                         if let Some(canonical) = canonical {
-                            out[position] = canonical;
+                            out[position] = Some(canonical);
                             parallel_done[offset] = true;
                         }
                     }
@@ -285,7 +284,7 @@ impl ReadState {
                             }),
                         )?;
                     }
-                    let (canonical, _) = Resolver::new(
+                    let verified = Resolver::new(
                         source,
                         i64::MAX,
                         capacities,
@@ -298,13 +297,15 @@ impl ReadState {
                         &mut counters,
                     )
                     .resolve_at(root)?;
-                    out[position] = canonical;
+                    out[position] = Some(verified);
                 }
                 from = next;
             }
             start = end;
         }
-        Ok(out)
+        out.into_iter()
+            .map(|slot| slot.ok_or(StorageError::Integrity("read outcome")))
+            .collect()
     }
     /// [`Self::read`] with one result per requested position (#818 H5): the
     /// same demand, steps, caches and order, so healthy objects cost what
@@ -325,7 +326,7 @@ impl ReadState {
         source: &Fetch,
         capacities: &StorageCapacities,
         ids: &[ObjectId],
-    ) -> StorageResult<Vec<StorageResult<Vec<u8>>>> {
+    ) -> StorageResult<Vec<StorageResult<VerifiedObject>>> {
         if ids.len() > capacities.read_objects {
             return Err(StorageError::CapacityExceeded {
                 what: "storage.read_objects",
@@ -337,7 +338,8 @@ impl ReadState {
         let _per_object = source.per_object();
         self.pool.forget_prepared();
         source.locate(ids)?;
-        let mut out: Vec<Option<StorageResult<Vec<u8>>>> = ids.iter().map(|_| None).collect();
+        let mut out: Vec<Option<StorageResult<VerifiedObject>>> =
+            ids.iter().map(|_| None).collect();
         // Located roots with their output slots; an absent one is its own result.
         let mut roots = Vec::with_capacity(ids.len());
         for (position, id) in ids.iter().enumerate() {
@@ -476,7 +478,7 @@ impl ReadState {
                     )
                     .resolve_at(root);
                     out[position] = Some(match resolved {
-                        Ok((canonical, _)) => Ok(canonical),
+                        Ok(verified) => Ok(verified),
                         Err(error) if call_failure(&error) => return Err(error),
                         Err(error) => Err(error),
                     });

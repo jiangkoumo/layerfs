@@ -3,6 +3,7 @@ use super::lookup::Custody;
 use super::ReadFailure;
 use crate::ports::mount::{RequestServices, ServiceError, ServiceReply};
 use crate::{KernelReadOperation, KernelWindow, Refusal};
+use layerfs_content::SharedSlice;
 use layerfs_overlay::{KernelMount, OverlayError, CELL_BYTES, READ_WINDOW};
 use std::sync::Arc;
 
@@ -14,7 +15,9 @@ pub enum ReadDataInput {
 
 /// The bytes of one READ or READLINK reply. Its request holds nothing in the
 /// engine: no source, reader or lease was recorded, so nothing is released
-/// after the reply and dropping this value is all that ends it.
+/// after the reply and dropping this value is all that ends it. A reply
+/// owns its body or shares it with the cache it was read through (#393);
+/// either way the drop is the release.
 pub struct KernelData {
     bytes: Bytes,
     logical_len: Option<u64>,
@@ -22,13 +25,14 @@ pub struct KernelData {
 enum Bytes {
     /// A file window the visit decided whole, still in its completion.
     Visit(ServiceReply<Arc<KernelWindow>>),
-    Owned(Vec<u8>),
+    /// One body, shared or owned.
+    Owned(SharedSlice),
 }
 impl KernelData {
     pub fn bytes(&self) -> &[u8] {
         match &self.bytes {
             Bytes::Visit(window) => window.get().whole(false).unwrap_or_default(),
-            Bytes::Owned(data) => data,
+            Bytes::Owned(data) => data.as_slice(),
         }
     }
     /// The regular file's logical length from the same view as these bytes.
@@ -38,9 +42,11 @@ impl KernelData {
 
     /// One read-only owner visit copies the window's local bytes and names
     /// the base root the rest belongs to. Only when the rest is needed does
-    /// the request leave the receive loop, take one Store reader and read it
-    /// at that root. A window decided locally, a refusal and a window at or
-    /// beyond a remembered end of file take no reader and no hand-off.
+    /// the request take one Store reader and read it at that root. A window
+    /// decided locally, a refusal and a window at or beyond a remembered end
+    /// of file take no reader and read nothing from the Store. Each step runs
+    /// on the thread serving the request (a FUSE mount's receive loop), so
+    /// nothing is handed to another thread.
     ///
     /// The answer is the inode as it stood at the visit. A failure owns
     /// nothing in the engine either.
@@ -113,7 +119,7 @@ impl Custody {
         let window = KernelWindow::clone(visit.get());
         drop(visit);
         let base = if window.inherits(offset, link) {
-            // Provider reads never run on the loop that received the request.
+            // One Store reader, admitted outside the owner job.
             Some(self.services.base().await?)
         } else {
             None

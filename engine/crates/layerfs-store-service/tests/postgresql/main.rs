@@ -1,12 +1,15 @@
 #[allow(dead_code)]
 #[path = "../support/verify/adversary.rs"]
 mod adversary;
+mod commit_bench;
+mod concurrent_commits;
 mod custody;
 #[allow(dead_code)]
 #[path = "../support/fault/proxy.rs"]
 mod fault_proxy;
 mod interleave;
 mod open;
+mod pack_spill;
 mod phase_attribution;
 mod readdirplus_window;
 mod reader_idle;

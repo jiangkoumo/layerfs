@@ -3,12 +3,12 @@ use crate::{policy, StorageError, StorageResult};
 use std::{
     cell::Cell,
     collections::{BTreeMap, BTreeSet},
-    sync::OnceLock,
+    sync::{Arc, OnceLock},
 };
 
 #[derive(Debug)]
 struct Entry {
-    body: Vec<u8>,
+    body: Arc<Vec<u8>>,
     info: Option<crate::location::PackInfo>,
     unit: Option<(
         crate::pack::layout::PackHeader,
@@ -30,8 +30,8 @@ impl Entry {
         if let Some(parsed) = self.parsed.get() {
             return Ok(parsed);
         }
-        let header = crate::pack::layout::parse_header(&self.body)?;
-        let views = crate::pack::layout::directory_group_views(&self.body, header)?;
+        let header = crate::pack::layout::parse_header(self.body.as_slice())?;
+        let views = crate::pack::layout::directory_group_views(self.body.as_slice(), header)?;
         Ok(self.parsed.get_or_init(|| (header, views)))
     }
 }
@@ -45,9 +45,12 @@ pub struct PackCacheWork {
     /// Highest retained body-byte count, including the isolated singleton exception.
     pub peak_bytes: usize,
 }
-/// One reader/save's owned bodies. Ordinary retention is at most 2 MiB and
+/// One reader/save's bodies. Ordinary retention is at most 2 MiB and
 /// READ_OBJECT_LIMIT entries. An oversized singleton is isolated and bounded by
-/// SINGLETON_PACK_LIMIT. No body is shared with another operation or setup.
+/// SINGLETON_PACK_LIMIT. The cache is never shared with another operation or
+/// setup; a body in it may be: a pack this handle's Save published is the body
+/// that Save's own records hold (#393). The charge counts it here, and
+/// releasing it here leaves the body to its other holders.
 #[derive(Debug, Default)]
 pub struct PackCache {
     entries: BTreeMap<(i64, Option<usize>), Entry>,
@@ -84,7 +87,7 @@ impl PackCache {
     }
 
     /// Borrows an immutable retained body and records its recency.
-    pub fn get(&self, id: &i64) -> Option<&Vec<u8>> {
+    pub fn get(&self, id: &i64) -> Option<&Arc<Vec<u8>>> {
         let entry = self.entries.get(&(*id, None))?;
         let next = self.clock.get().saturating_add(1);
         self.clock.set(next);
@@ -105,7 +108,7 @@ impl PackCache {
         self.retained = 0;
     }
     /// Transfers one body out, preserving exact retained-byte accounting.
-    pub fn remove(&mut self, id: &i64) -> Option<Vec<u8>> {
+    pub fn remove(&mut self, id: &i64) -> Option<Arc<Vec<u8>>> {
         let entry = self.entries.remove(&(*id, None))?;
         self.retained -= entry.body.len();
         Some(entry.body)
@@ -161,12 +164,14 @@ impl PackCache {
         Ok(())
     }
     /// Admits a real acquired immutable body, releasing only needed victims.
-    pub fn insert(&mut self, id: i64, body: Vec<u8>) -> StorageResult<()> {
+    /// A body its caller shares is kept as that same body (#393).
+    pub fn insert(&mut self, id: i64, body: impl Into<Arc<Vec<u8>>>) -> StorageResult<()> {
+        let body = body.into();
         if id <= 0 || body.is_empty() || body.len() > policy::SINGLETON_PACK_LIMIT {
             return Err(StorageError::Integrity("pack cache body"));
         }
         if let Some(prior) = self.get(&id) {
-            if prior != &body {
+            if !Arc::ptr_eq(prior, &body) && prior.as_ref() != body.as_ref() {
                 return Err(StorageError::Integrity("immutable cached pack changed"));
             }
             return Ok(());
@@ -195,7 +200,7 @@ impl PackCache {
         );
         Ok(())
     }
-    fn remove_entry(&mut self, key: (i64, Option<usize>)) -> Option<Vec<u8>> {
+    fn remove_entry(&mut self, key: (i64, Option<usize>)) -> Option<Arc<Vec<u8>>> {
         let entry = self.entries.remove(&key)?;
         self.retained -= entry.body.len();
         Some(entry.body)
@@ -225,7 +230,7 @@ impl PackCache {
             Ok(Some(crate::encoding::GroupSlice {
                 header,
                 view,
-                bytes: &entry.body,
+                bytes: entry.body.as_slice(),
             }))
         } else {
             let (header, views) = entry.parsed_directory()?;
@@ -261,7 +266,7 @@ impl PackCache {
             return Some(crate::encoding::GroupSlice {
                 header,
                 view,
-                bytes: &entry.body,
+                bytes: entry.body.as_slice(),
             });
         }
         let (header, views) = entry.parsed_directory().ok()?;
@@ -515,7 +520,7 @@ impl PackCache {
         self.entries.insert(
             (info.pack_id, Some(number)),
             Entry {
-                body,
+                body: Arc::new(body),
                 info: Some(info),
                 unit: Some((header, view)),
                 parsed: OnceLock::new(),

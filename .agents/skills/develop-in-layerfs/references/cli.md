@@ -32,7 +32,9 @@ layerfs help <family> <call>      # one call's arguments, options and answer
 
 On some calls only: `--expected <commit>` (`branch merge`, `branch publish`,
 `workspace commit`, file writes: refuse `Conflict` unless the Branch's head
-is that Commit; on a file write use `--unchanged-since` instead) and
+is that Commit; a file write checks the head it starts from, and a Commit
+that lands while it runs is merged, `merged: true`; on a file write use
+`--unchanged-since` instead) and
 `--progress` (long calls: progress on stderr).
 
 | Exit | Meaning |
@@ -67,7 +69,7 @@ is refused.
 | `branch list <project> [--prefix P]` | Branches and heads |
 | `branch merge <project> <into> <from> [--into <new>] [--expected <commit>] -m M` | merges `<from>` into `<into>`, or into a new Branch with `--into`; `main` changes only by publish |
 | `branch publish <project> <branch> [--at <commit>] --expected <main's head>` | moves `main` to that Commit; never `--force` |
-| `branch remove <project> <branch>` | only a plumbing Branch you made |
+| `branch remove <project> <branch>` | only when the user asks: every Branch, plumbing included, is kept |
 | `commit list <project> <branch> [--limit N]` | message, caller, time of the Commits made since the Branch forked; a fresh fork has none, and older history is on the Branch it forked from |
 | `commit get <project> <commit> [--branch B]` | one Commit; `--branch` refuses unless it is in that Branch's history. `--detail` adds stored bytes and `base`: the Branch's fork point, the same on all its Commits, not the head a write started from (that is `parent`) |
 | `commit diff <project> <ref> [--from <ref>] [--path P] [--with patch]` | changed paths, 100 a page (`--limit` up to 1000, `--cursor`); `--with patch` for the text |
@@ -75,8 +77,11 @@ is refused.
 | `project get <project>`; `project stats <project> [--branch B]` | state; sizes (of `main` unless `--branch`) |
 
 `--unchanged-since <commit>` (`file write`, `edit`, `apply`, `rm`, `mv`,
-`cp`) refuses `Conflict` if a path the call changes differs at the head from
-that Commit; unrelated Commits do not matter.
+`cp`) refuses `Conflict` if a path the call changes differs, at the head the
+call starts from, from that Commit; unrelated Commits do not matter. A Commit
+that lands on the same file while the call runs is merged with the change, a
+text file line by line (`merged: true`): only a change to the same lines, or
+to a binary or oversized file, is refused `Conflict`.
 
 **A write's answer:** `commit`, the new head; `unchanged: true` when nothing
 changed (no Commit; `commit` is the head); `merged: true` when the Branch

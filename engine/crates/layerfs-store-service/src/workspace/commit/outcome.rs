@@ -104,6 +104,25 @@ pub struct CapturedConstruction {
     pub released: Vec<ReleasedOwner>,
     /// The submission failure that ended the release sequence.
     pub release_error: Option<OwnerError>,
+    /// Both threads' hand-over walls of the pipeline, once it ran.
+    pub handoff: CommitHandoff,
+}
+/// Hand-off call walls between the construct producer thread and the Save
+/// thread during one pipelined Commit. The two threads' walls overlap each
+/// other and the Commit's phases; never add them to either.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct CommitHandoff {
+    /// Save thread wall accepting finalized objects and serving the
+    /// producer's reads.
+    pub accept_ns: u64,
+    /// Save thread wall waiting for the producer's next message or its
+    /// result, immediate receives included.
+    pub wait_ns: u64,
+    /// Producer wall handing a message to the queue, non-blocking sends
+    /// included.
+    pub blocked_ns: u64,
+    /// Producer wall waiting for the Save thread to answer a same-Save read.
+    pub read_wait_ns: u64,
 }
 /// One owner of a namespace attempt whose release is known done.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -173,6 +192,9 @@ pub struct CommitSuccess {
     pub merge: Option<MergeReport>,
     pub saved: WriteOutcome,
     pub storage: Diagnostics,
+    /// The Save's stage walls and selection profile, as its handle
+    /// recorded them (`Storage::save_work`); diagnostics, not a contract.
+    pub save: Option<layerfs_storage::save::SaveWork>,
     /// `None` when an unchanged Workspace answered UpToDate without one.
     pub capture: Option<Capture>,
     /// The product constructor's receipt; None under a caller's constructor.

@@ -13,8 +13,8 @@
 //! migrates nothing: a schema version 2, 3, 4 or 5 Store is refused by name
 //! and any other schema mismatch is `Integrity` (2.0 has no backward
 //! compatibility; `store upgrade` converts versions 3, 4 and 5).
-//! A merge's records live in the writer connection's temporary tables
-//! (`merge_records.rs`), not here.
+//! A merge's records never reach the server: they stay in the merging
+//! process and spill to a private local file (`storage/merge_spill.rs`).
 use super::session::{connection::Session, transaction::Transaction};
 use crate::backend::error::BackendError;
 use crate::backend::seam::Param;
@@ -52,7 +52,7 @@ const ACQUISITION_TABLES: [&str; 3] = ["init_entry", "init_host_file", "init_ope
 /// version 2 schema with
 /// [`POSTGRES_SCHEMA_2`](crate::backend::records::POSTGRES_SCHEMA_2) and a
 /// version 1 schema as malformed; an open converts none.
-pub(crate) const SCHEMA_VERSION: i64 = 6;
+pub(crate) const SCHEMA_VERSION: i64 = 7;
 /// The schema version 2.0 refuses by name (D5): the Store layout before
 /// 2.0's version 3.
 const PRE_2_0_VERSION: i64 = 2;
@@ -65,6 +65,9 @@ const PRE_AUTHOR_VERSION: i64 = 4;
 /// The schema version refused by name since the author-to-caller rename:
 /// 2.0's layout before [`SCHEMA_VERSION`] 6 named each Commit's caller.
 const PRE_CALLER_VERSION: i64 = 5;
+/// The schema version refused by name since #389 stage A: 2.0's layout before
+/// [`SCHEMA_VERSION`] 7 enforced `UNIQUE (object_id)` on `object_location`.
+const PRE_OBJECT_ID_UNIQUE_VERSION: i64 = 6;
 /// Every table of one Store schema, in name order.
 pub(crate) const TABLES: [&str; 27] = [
     "absorbed",
@@ -386,6 +389,9 @@ fn refuse_pre_2_0(row: &SimpleQueryRow, at: usize) -> Result<(), BackendError> {
         }
         (Ok(PRE_CALLER_VERSION), _) | (_, Ok(PRE_CALLER_VERSION)) => {
             Err(BackendError::PostgresSchema5)
+        }
+        (Ok(PRE_OBJECT_ID_UNIQUE_VERSION), _) | (_, Ok(PRE_OBJECT_ID_UNIQUE_VERSION)) => {
+            Err(BackendError::PostgresSchema6)
         }
         _ => Ok(()),
     }

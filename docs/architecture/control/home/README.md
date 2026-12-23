@@ -306,7 +306,7 @@ is in the home; a worker's root that holds a sqlite Store's file keeps
 
 | Names | Whose | Source |
 | --- | --- | --- |
-| `layerfs.json`, `layerfs.lock`, `generation`, `machine/`, `store/`, `sandbox/`, `backup/`, `log/`, `trace/`, `run/` (`run/image-lock/<machine>/`, the image copy locks) | LayerFS's: every path it builds in a home starts with one of them (`OWN`, with `secret/`) | [`disk/paths.rs`](../../../../control/crates/layerfs-home/src/disk/paths.rs), [`disk/layout.rs`](../../../../control/crates/layerfs-home/src/disk/layout.rs) `OWN`, [`image/copy/lock.rs`](../../../../control/crates/layerfs-sandbox/src/image/copy/lock.rs) |
+| `layerfs.json`, `layerfs.lock`, `generation`, `machine/`, `store/`, `sandbox/`, `backup/`, `log/`, `trace/`, `run/` (`run/image-lock/<machine>/`, the image copy locks), `tmp/` (the private folders of this home's Store calls, overlay template and merge spill, when the system's temporary directory is not on a local disk, such as a `/tmp` on tmpfs; made only in a home that has its `layerfs.json` (or a machine worker's own root); each is locked by its process, and the next process to make one removes those whose process ended without closing) | LayerFS's: every path it builds in a home starts with one of them (`OWN`, with `secret/`) | [`disk/paths.rs`](../../../../control/crates/layerfs-home/src/disk/paths.rs), [`disk/layout.rs`](../../../../control/crates/layerfs-home/src/disk/layout.rs) `OWN`, [`image/copy/lock.rs`](../../../../control/crates/layerfs-sandbox/src/image/copy/lock.rs) |
 | `secret/` | LayerFS's PostgreSQL Store passwords (kind `login`) and bucket keys, `secret/<kind>/<name>.json` | [`secret/saved.rs`](../../../../control/crates/layerfs-home/src/secret/saved.rs) |
 | anything else, such as `dsh/` in a legacy home | not LayerFS's: never read, reported or moved; `home move` leaves it in the old folder (`left`) | [`home/relocate.rs`](../../../../control/crates/layerfs-inspect/src/home/relocate.rs) |
 | `runtime/`, `job/`, `stat/`, `preset/` | an integration's. LayerFS never reads a build from `runtime/` (dsh-layerfs's `runtime/<version>-<sha12>/` folders included): a CLI uses the bundle and host daemon beside itself ([Builds](../machines/workers-and-reach.md#where-the-bundle-and-the-host-daemon-come-from)), and no home or user cache holds a build for it (there is no `~/.cache/layerfs/bundle/` place). LayerFS creates none of them; made before the first call they leave the folder a new home ([Opening a home](#opening-a-home)), and neither the home doctor's records scan (four fixed folders) nor a leftover sweep (which never lists the home itself) lists, reads or reports them | [`home/scan.rs`](../../../../control/crates/layerfs-inspect/src/home/scan.rs) `scan`, [`sweep.rs`](../../../../control/crates/layerfs-sandbox/src/record/sweep.rs) |
@@ -347,7 +347,11 @@ one read and one write, and nothing is taken while it is held
 
 Waits are readiness waits, not retries. Within one process, calls take
 turns before the file lock (a `flock` belongs to the open file
-description); a thread that holds the home lock takes it again at once.
+description); a thread that holds the home lock takes it again at once,
+however the home is spelled. Takes meet by the device and inode of
+`layerfs.lock`, which a take opens (making the home folder and the file
+when missing) before it waits; a take under the spelling this thread
+already holds opens nothing.
 
 ### Names
 

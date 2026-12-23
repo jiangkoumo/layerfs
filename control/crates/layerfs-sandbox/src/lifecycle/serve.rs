@@ -843,12 +843,15 @@ pub(crate) fn clear_inside(
 /// mount points its Workspace records name are cleared
 /// ([`crate::Daemon::clear_mounts`]); its recorded process is ended when
 /// that exact process still runs (TERM, then KILL: a process now under
-/// its id that is not it is never signalled), their Store mount intents are
-/// ended once the daemon is confirmed dead or stopped, then one Delete of
-/// its folder (every overlay in it, whatever it holds: nothing refuses
+/// its id that is not it is never signalled), then one Delete of its
+/// folder (every overlay in it, whatever it holds: nothing refuses
 /// because one holds changes), then its records, those of its
 /// Workspaces and its `SandboxRecord.daemons` entry, under the Sandbox
-/// folder's guard, which the caller holds (`route::place`). A Workspace
+/// folder's guard, which the caller holds (`route::place`). Once its process
+/// is stopped or proven gone and its folder deleted, each of those
+/// Workspaces' mount intents is ended once on its Store
+/// (`crate::lifecycle::mount_intents::end_reclaimed`), as a Sandbox's close
+/// ends a drained Workspace's; one the Store refuses stays. A Workspace
 /// record this build cannot read is left as it is; a daemon record this
 /// build cannot read (an earlier build's) ends no process, ends no Store
 /// intent and deletes no folder, and only its records go. A readable record
@@ -860,6 +863,16 @@ pub(crate) fn clear_inside(
 /// cannot be read at all may still be the daemon, so the close is refused
 /// `Busy`, naming it, and nothing is cleared, ended or deleted.
 pub fn reclaim_daemon(host: &Host, store: &str) -> Result<(), SdkRefusal> {
+    reclaim_daemon_handed(host, store).map(drop)
+}
+
+/// [`reclaim_daemon`], returning any reclaimed Workspaces' mount intents
+/// that still need the caller's PostgreSQL Store URL
+/// (`crate::lifecycle::mount_intents::end_reclaimed`).
+pub fn reclaim_daemon_handed(
+    host: &Host,
+    store: &str,
+) -> Result<Vec<crate::lifecycle::mount_intents::Bound>, SdkRefusal> {
     let id = host.sandbox()?;
     let directory = crate::record::discovery::sandbox_dir(host)?;
     // a daemon record this build cannot read (an earlier build's) names
@@ -868,6 +881,10 @@ pub fn reclaim_daemon(host: &Host, store: &str) -> Result<(), SdkRefusal> {
     // a readable record of this build must belong to this deployment's run
     // root before any mount, Store holder, or file is touched.
     let value = crate::record::discovery::daemon_record(&directory, store)?;
+    let unreadable = value
+        .as_ref()
+        .is_some_and(|value| crate::record::reopen::unread(value).is_some());
+    let value = if unreadable { None } else { value };
     let found = match value {
         None => None,
         Some(value) => {
@@ -883,7 +900,7 @@ pub fn reclaim_daemon(host: &Host, store: &str) -> Result<(), SdkRefusal> {
         .into_iter()
         .filter(|(_, workspace)| workspace.store() == Some(store))
         .collect();
-    if found.is_none() {
+    if found.is_none() && !unreadable {
         for (_, workspace) in &workspaces {
             if crate::lifecycle::dead_daemon::has_active_mount_intent(host, store, workspace)? {
                 return Err(refused(
@@ -902,12 +919,16 @@ pub fn reclaim_daemon(host: &Host, store: &str) -> Result<(), SdkRefusal> {
         .collect();
     let bound: Vec<_> = workspaces
         .iter()
-        .map(|(path, workspace)| crate::lifecycle::mount_intents::Bound {
-            path: workspace
-                .path()
-                .map(str::to_owned)
-                .unwrap_or_else(|| path.display().to_string()),
-            bound: crate::lifecycle::dead_daemon::recorded_bound(workspace),
+        .filter_map(|(path, workspace)| {
+            crate::lifecycle::dead_daemon::recorded_bound(workspace).map(|bound| {
+                crate::lifecycle::mount_intents::Bound {
+                    path: workspace
+                        .path()
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| path.display().to_string()),
+                    bound: Some(bound),
+                }
+            })
         })
         .collect();
     // its mounts first (the engine no longer clears the shared mount home
@@ -933,6 +954,7 @@ pub fn reclaim_daemon(host: &Host, store: &str) -> Result<(), SdkRefusal> {
             )
         })?;
     }
+    let mut handed = Vec::new();
     if let Some((recorded, live)) = found {
         // its exact process, when it still runs, is ended; one gone, or a
         // pid that now names another process, is never signalled
@@ -943,8 +965,10 @@ pub fn reclaim_daemon(host: &Host, store: &str) -> Result<(), SdkRefusal> {
             }
             None => recorded.stopped(),
         };
-        crate::lifecycle::dead_daemon::end_dead_intents(host, store, &bound)?;
         owner.delete().map_err(refusal::wire)?;
+        // its owner is stopped and its folder gone: each mount intent is
+        // ended once, as a Sandbox's close ends a drained Workspace's
+        handed = crate::lifecycle::mount_intents::end_reclaimed(host, store, &bound);
     }
     // Every record that names a mount this daemon lost goes: the Workspace
     // record and the unmount record beside it, so a path with no daemon left
@@ -968,5 +992,5 @@ pub fn reclaim_daemon(host: &Host, store: &str) -> Result<(), SdkRefusal> {
             sandbox.without_daemon(store).write_in(&directory)?;
         }
     }
-    Ok(())
+    Ok(handed)
 }

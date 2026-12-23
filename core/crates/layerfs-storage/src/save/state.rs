@@ -26,8 +26,8 @@ use std::{
 
 /// Encode and decode regions of finished Saves, kept for the next Save
 /// (F-043), as many as concurrent Saves need ([`RegionPool`]).
-static IDLE_ENCODE: RegionPool = RegionPool::new();
-static IDLE_DECODE: RegionPool = RegionPool::new();
+pub(super) static IDLE_ENCODE: RegionPool = RegionPool::new();
+pub(super) static IDLE_DECODE: RegionPool = RegionPool::new();
 
 /// A codec workspace built in a plain region.
 pub(super) trait Region: Sized {
@@ -64,7 +64,7 @@ pub(super) struct Kept<W: Region> {
     idle: &'static RegionPool,
 }
 impl<W: Region> Kept<W> {
-    fn new(idle: &'static RegionPool) -> StorageResult<Self> {
+    pub(super) fn new(idle: &'static RegionPool) -> StorageResult<Self> {
         let region = idle.borrow();
         // Made before the workspace, so a failed build still ends the borrow.
         let mut kept = Self {
@@ -163,6 +163,10 @@ pub(super) struct State<'a> {
     pub(super) chain_total: ChainCounters,
     pub(super) delta: DeltaCounters,
     pub(super) profile: SaveProfile,
+    /// The handle's locates by site when this Save began (#414).
+    pub(super) locates_start: crate::save::LocateSites,
+    /// The handle's Store waits when this Save began (#414).
+    pub(super) waits_start: crate::save::PortWaits,
     pub(super) outcome: WriteOutcome,
     pub(super) next_pack: i64,
     pub(super) pack_end: i64,
@@ -172,6 +176,18 @@ pub(super) struct State<'a> {
     /// A write of this Save (a reservation or a publication) ended with an
     /// unknown outcome: an unfinished Save then keeps no id for the handle.
     pub(super) write_uncertain: bool,
+    /// The captured wave sent on the publication peer and not yet
+    /// acknowledged (#342); its batch is held for this handle's reads.
+    pub(super) in_flight: std::collections::VecDeque<super::publish::register::InFlight>,
+    /// Answers once the last wave sent on a peer ended, whether it
+    /// committed: the next wave commits only after it (#342).
+    pub(super) wave_chain: Option<std::sync::mpsc::Receiver<bool>>,
+    /// This Save's publication peers, one per in-flight slot, opened on
+    /// first use and owned by this Save alone (#342): dropped, they close.
+    pub(super) peers: Vec<Option<std::sync::Arc<dyn crate::port::PackPersistence>>>,
+    /// The current membership slice's FULL records, encoded by workers
+    /// while it is admitted (`prepare/ahead.rs`, #342).
+    pub(super) ahead: Option<std::sync::Arc<super::prepare::ahead::Shared>>,
 }
 impl<'a> State<'a> {
     pub(super) fn new(storage: &'a Storage) -> StorageResult<Self> {
@@ -211,9 +227,15 @@ impl<'a> State<'a> {
             chain_total: ChainCounters::default(),
             delta: DeltaCounters::default(),
             profile: SaveProfile::default(),
+            locates_start: storage.source.locate_sites(),
+            waits_start: storage.source.port_waits(),
             outcome: WriteOutcome::default(),
             unapplied_release: None,
             write_uncertain: false,
+            in_flight: std::collections::VecDeque::new(),
+            wave_chain: None,
+            peers: vec![None; super::publish::register::IN_FLIGHT],
+            ahead: None,
             next_pack: 0,
             pack_end: 0,
         };

@@ -60,8 +60,8 @@ Shared rules:
 | Line windows | `read` and `blame` take `--line` (1-based, default 1) and `--limit` (`read` 1 or more, `blame` 1 to 2,000); `read` also takes `--offset` with `--at` to resume directly at a line byte offset authenticated by `--offset-proof`. A read returns up to 48 KiB whatever its line limit (the Store's reply budget, `window::BYTES`, bounds the answer, not the line count), and blame returns up to 2,000 lines. Both answer `next_line` (and `read` can answer `next_offset` and `next_offset_proof`) while lines are left | [`text/window.rs`](../../../../engine/crates/layerfs-store-service/src/filesystem/text/window.rs) |
 | Writes | through a private Workspace bound to the Branch's head, then one Commit through the Store's single writer. A write to `main` is `InvalidInput` (raised `ReadOnly`) with a `fix` that forks a Branch; `main` changes only through `branch.publish`. The bind registers a mount admission, so a live Init of the project, a removal of the Branch or project, or a Store compaction refuses it; a publish or merge of any Branch, this one's included, does not (both only hold GC away, and the Commit meets a moved head as it always does) | [`change/run.rs`](../../../../engine/crates/layerfs-store-service/src/filesystem/change/run.rs) |
 | Write answer | `commit`, the new Commit's full id; `unchanged` when nothing changed (`commit` is then the head); `merged` when the Branch moved during the call and the change was merged; `overwritten` (the first 20, then `overwritten_count`) for the paths `.lww` rules took. The long form adds `outcome` (`committed`, `merged` or `unchanged`), `branch`, `parent`, `root`, `message` and `created_at` | [`write.rs`](../../../../control/crates/layerfs-store/src/data/file/write.rs) |
-| Head guard | `--expected C`: the head the call's private Workspace bound to must be `C` (an id or prefix), else `Conflict` naming the head as `commit`. An empty `C` (as a failed shell lookup leaves it) is `InvalidInput`, refused before any route is chosen, as an empty `--unchanged-since`, `--at` or `cp --from` is: a guard given is never dropped | same, [`arguments.rs`](../../../../api/crates/layerfs-api/src/dispatch/guard/arguments.rs) |
-| Path guards | `--unchanged-since C` (`write`, `edit`, `rm`, `mv`, `cp`, `apply`): every path the call changes must be at the head as it was at `C`, else `Conflict`; Commits that changed other paths do not refuse it. `C` is an id or a prefix of 8 or more characters and must be in the Branch's history, else `NotFound` (raised `NotInHistory`). A path absent at both is unchanged; a folder `rm` removes, `mv` moves away or `cp` copies onto counts with everything under it; a folder `chmod` or `mkdir` changes counts alone; `cp`'s source is read, not changed. `--create` (`write`): the path must not exist at the head, else `Conflict`. Both are checked against the head the private Workspace bound to, where `--expected` is, and may be given with it. A Commit that lands after that bind merges with the call's change as every write does, so a path both changed is the merge's `Conflict` and nothing is lost (a path a `.lww` rule takes is overwritten, as always, and named in `overwritten`). The refusal names the paths in its message and as `conflicts` (the first 20, then `conflicts_count`), the head as `commit`; its detail adds `reason` (`exists` or `changed`), `branch`, `head`, `since` and the whole `conflicts` list | [`change/guard.rs`](../../../../engine/crates/layerfs-store-service/src/filesystem/change/guard.rs) |
+| Head guard | `--expected C`: the head the call's private Workspace bound to must be `C` (an id or prefix), else `Conflict` naming the head as `commit`. It is checked at the bind only: a Commit that lands after the bind merges with the call's change (`merged`), and the call is not refused for it (the Commit is made with no expected head; `workspace commit --expected` is checked again at publication). An empty `C` (as a failed shell lookup leaves it) is `InvalidInput`, refused before any route is chosen, as an empty `--unchanged-since`, `--at` or `cp --from` is: a guard given is never dropped | same, [`arguments.rs`](../../../../api/crates/layerfs-api/src/dispatch/guard/arguments.rs) |
+| Path guards | `--unchanged-since C` (`write`, `edit`, `rm`, `mv`, `cp`, `apply`): every path the call changes must be at the head as it was at `C`, else `Conflict`; Commits that changed other paths do not refuse it. `C` is an id or a prefix of 8 or more characters and must be in the Branch's history, else `NotFound` (raised `NotInHistory`). A path absent at both is unchanged; a folder `rm` removes, `mv` moves away or `cp` copies onto counts with everything under it; a folder `chmod` or `mkdir` changes counts alone; `cp`'s source is read, not changed. `--create` (`write`): the path must not exist at the head, else `Conflict`. Both are checked against the head the private Workspace bound to, where `--expected` is, and may be given with it. A Commit that lands after that bind merges with the call's change as every write does: a text file both changed merges line by line, so only a change to the same lines (or a binary, oversized or type change) is the merge's `Conflict`, and nothing is lost either way (a path a `.lww` rule takes is overwritten, as always, and named in `overwritten`). The refusal names the paths in its message and as `conflicts` (the first 20, then `conflicts_count`), the head as `commit`; its detail adds `reason` (`exists` or `changed`), `branch`, `head`, `since` and the whole `conflicts` list | [`change/guard.rs`](../../../../engine/crates/layerfs-store-service/src/filesystem/change/guard.rs) |
 | Message | `-m` in the shell; without one the Commit message is `Apply filesystem changes` | same |
 | Mode | octal text, four digits `0000` to `7777` (`"0644"`), as `stat` answers it. A new file is `0644` and an existing one keeps its mode; a folder `mkdir` makes gets `--mode`, missing parents `0755` | [`change/mutation.rs`](../../../../engine/crates/layerfs-store-service/src/filesystem/change/mutation.rs) |
 | Scope | every path must be the scope's folder or under it; Branch names are composed into the scope's namespace; `file.history` is refused (`out of scope: history`) | [`guard/scope.rs`](../../../../api/crates/layerfs-api/src/dispatch/guard/scope.rs) |
@@ -387,9 +387,9 @@ Node    await layerfs.file.write(project, branch, path, content, { mode, create,
 | `path` | text | an absolute path |
 | `content` | content | the file's bytes, text or bytes; the shell reads stdin or `--from <file>` |
 | `mode` option | text | permission bits in octal, such as 0644, spelled as `file stat` answers them; a new file is 0644 and an existing one keeps its mode |
-| `create` option | bool | refuse `Conflict` if the path exists at the head: write only a new file |
-| `expected` option | name | refuse `Conflict` unless the Branch's head is this Commit |
-| `unchanged_since` option | name | refuse `Conflict` if a path this call changes differs at the head from this Commit (an id or a prefix of 8 or more characters, in the Branch's history) |
+| `create` option | bool | refuse `Conflict` if the path exists when the call starts: write only a new file; a file added there later refuses `Conflict` unless it holds the same bytes |
+| `expected` option | name | refuse `Conflict` unless the Branch's head is this Commit when the call starts; a Commit that lands later merges with the change, and refuses `Conflict` only where it cannot merge |
+| `unchanged_since` option | name | refuse `Conflict` if a path this call changes differs from this Commit (an id or a prefix of 8 or more characters, in the Branch's history) at the head the call starts on; a Commit that lands later merges, as for `expected` |
 | `message` option | text | the Commit message; `-m` in the shell; default `Apply filesystem changes` |
 
 | Answer | Keys |
@@ -456,8 +456,8 @@ Node    await layerfs.file.edit(project, branch, path, { old_string, new_string,
 | `old_string` option | text | the text to replace; required |
 | `new_string` option | text | its replacement; required |
 | `replace_all` option | bool | replace every occurrence instead of exactly one |
-| `expected` option | name | refuse `Conflict` unless the Branch's head is this Commit |
-| `unchanged_since` option | name | refuse `Conflict` if a path this call changes differs at the head from this Commit (an id or a prefix of 8 or more characters, in the Branch's history) |
+| `expected` option | name | refuse `Conflict` unless the Branch's head is this Commit when the call starts; a Commit that lands later merges with the change, and refuses `Conflict` only where it cannot merge |
+| `unchanged_since` option | name | refuse `Conflict` if a path this call changes differs from this Commit (an id or a prefix of 8 or more characters, in the Branch's history) at the head the call starts on; a Commit that lands later merges, as for `expected` |
 | `message` option | text | the Commit message; `-m` in the shell; default `Apply filesystem changes` |
 
 | Answer | Keys |
@@ -503,8 +503,8 @@ Node    await layerfs.file.rm(project, branch, path, { recursive, expected, unch
 | `branch` | name | a Branch name |
 | `path` | text | an absolute path |
 | `recursive` option | bool | remove a folder with everything in it |
-| `expected` option | name | refuse `Conflict` unless the Branch's head is this Commit |
-| `unchanged_since` option | name | refuse `Conflict` if a path this call changes differs at the head from this Commit (an id or a prefix of 8 or more characters, in the Branch's history) |
+| `expected` option | name | refuse `Conflict` unless the Branch's head is this Commit when the call starts; a Commit that lands later merges with the change, and refuses `Conflict` only where it cannot merge |
+| `unchanged_since` option | name | refuse `Conflict` if a path this call changes differs from this Commit (an id or a prefix of 8 or more characters, in the Branch's history) at the head the call starts on; a Commit that lands later merges, as for `expected` |
 | `message` option | text | the Commit message; `-m` in the shell; default `Apply filesystem changes` |
 
 | Answer | Keys |
@@ -538,7 +538,7 @@ Node    await layerfs.file.mkdir(project, branch, path, { mode, expected, messag
 | `branch` | name | a Branch name |
 | `path` | text | an absolute path |
 | `mode` option | text | permission bits of the folder when it is made, in octal, such as 0755; missing parents get 0755 |
-| `expected` option | name | refuse `Conflict` unless the Branch's head is this Commit |
+| `expected` option | name | refuse `Conflict` unless the Branch's head is this Commit when the call starts; a Commit that lands later merges with the change, and refuses `Conflict` only where it cannot merge |
 | `message` option | text | the Commit message; `-m` in the shell; default `Apply filesystem changes` |
 
 | Answer | Keys |
@@ -571,8 +571,8 @@ Node    await layerfs.file.mv(project, branch, from, to, { expected, unchanged_s
 | `branch` | name | a Branch name |
 | `from` | text | the absolute path moved |
 | `to` | text | the absolute path it moves to |
-| `expected` option | name | refuse `Conflict` unless the Branch's head is this Commit |
-| `unchanged_since` option | name | refuse `Conflict` if a path this call changes differs at the head from this Commit (an id or a prefix of 8 or more characters, in the Branch's history) |
+| `expected` option | name | refuse `Conflict` unless the Branch's head is this Commit when the call starts; a Commit that lands later merges with the change, and refuses `Conflict` only where it cannot merge |
+| `unchanged_since` option | name | refuse `Conflict` if a path this call changes differs from this Commit (an id or a prefix of 8 or more characters, in the Branch's history) at the head the call starts on; a Commit that lands later merges, as for `expected` |
 | `message` option | text | the Commit message; `-m` in the shell; default `Apply filesystem changes` |
 
 | Answer | Keys |
@@ -606,8 +606,8 @@ Node    await layerfs.file.cp(project, branch, path, to, { from, overwrite, expe
 | `to` | text | the absolute path of the copy |
 | `from` option | name | copy `path` as this Branch, `main` or Commit (an id or a prefix of 8 or more characters) holds it; the Branch's own head when left out |
 | `overwrite` option | bool | replace what `to` holds instead of refusing `Exists` |
-| `expected` option | name | refuse `Conflict` unless the Branch's head is this Commit |
-| `unchanged_since` option | name | refuse `Conflict` if a path this call changes differs at the head from this Commit (an id or a prefix of 8 or more characters, in the Branch's history) |
+| `expected` option | name | refuse `Conflict` unless the Branch's head is this Commit when the call starts; a Commit that lands later merges with the change, and refuses `Conflict` only where it cannot merge |
+| `unchanged_since` option | name | refuse `Conflict` if a path this call changes differs from this Commit (an id or a prefix of 8 or more characters, in the Branch's history) at the head the call starts on; a Commit that lands later merges, as for `expected` |
 | `message` option | text | the Commit message; `-m` in the shell; default `Apply filesystem changes` |
 
 | Answer | Keys |
@@ -667,8 +667,8 @@ Node    await layerfs.file.apply(project, branch, changes, { expected, unchanged
 | `project` | project | `<store>/<project>` |
 | `branch` | name | a Branch name |
 | `changes` | JSON | a list of changes or unified diff text. The CLI accepts the diff with `--patch <file>` or `--patch -` |
-| `expected` option | name | refuse `Conflict` unless the Branch's head is this Commit |
-| `unchanged_since` option | name | refuse `Conflict` if a path this call changes differs at the head from this Commit (an id or a prefix of 8 or more characters, in the Branch's history) |
+| `expected` option | name | refuse `Conflict` unless the Branch's head is this Commit when the call starts; a Commit that lands later merges with the change, and refuses `Conflict` only where it cannot merge |
+| `unchanged_since` option | name | refuse `Conflict` if a path this call changes differs from this Commit (an id or a prefix of 8 or more characters, in the Branch's history) at the head the call starts on; a Commit that lands later merges, as for `expected` |
 | `message` option | text | the Commit message; `-m` in the shell; default `Apply filesystem changes` |
 
 | Answer | Keys |

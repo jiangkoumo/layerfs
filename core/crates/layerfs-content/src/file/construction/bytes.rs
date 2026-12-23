@@ -197,7 +197,7 @@ pub fn inspect(
     scope.run(|inspect| {
         let canonical = inspect
             .child("content.inspect")
-            .run(|_| reader.read_canonical(root))?;
+            .run(|_| reader.read_canonical_shared(root))?;
         classify(&canonical)
     })
 }

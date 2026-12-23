@@ -19,9 +19,14 @@ once; nothing in LayerFS retries. Add `--caller <caller>` to every call.
 
 ## Doctors
 
-A doctor only reads: it takes no lock and changes nothing. Each finding has
-a severity, the thing it is about, and a `fix` naming the call that clears
-it. `error` is what makes calls fail; `warning` is left over or out of date.
+A doctor reports problems without settling operations or deleting leftovers.
+A PostgreSQL reachability check can take the Store's record lock to save
+the result in the local `observed.json` file for `store get`.
+
+An `error` means the affected node is unusable. A `warning` means it is
+still usable. The short report includes `fix` only for a proven remedy.
+For an error or warning, use `--detail` to see the `remedy` or, when there
+is none, `no_fix_reason`.
 
 | Doctor | Checks |
 | --- | --- |
@@ -52,7 +57,7 @@ skill ([your build](../SKILL.md#your-build)).
 | `InUse` | something holds it: commit or unmount the Workspaces the message lists, if they are yours |
 | `Busy` | another operation runs on it (a command in the mount, another call): wait for it, or `workspace cancel` your own command. A `file` write refused `Busy` (`BusyOp`) while another agent publishes is safe to run again after a few seconds |
 | `Dirty` | uncommitted changes stand in the way: commit, or unmount with `--discard` |
-| `Conflict` | from `branch merge`: [resolve the merge](work.md#resolve-a-conflict). From `workspace commit`: unmount `--discard`, mount again, redo the step ([work](work.md#resolve-a-conflict)). From a `file` write: the path exists (`--create`), changed since `--unchanged-since`, or the head is not `--expected`; read the file again and redo the change. Never `--force` |
+| `Conflict` | from `branch merge`: [resolve the merge](work.md#resolve-a-conflict). From `workspace commit`: unmount `--discard`, mount again, redo the step ([work](work.md#resolve-a-conflict)). From a `file` write: the path exists (`--create`), changed since `--unchanged-since`, or the head is not `--expected` when the call starts, or a Commit that landed while it ran changed the same lines; read the file again and redo the change. Never `--force` |
 | `Capacity` | a limit: the Workspaces a daemon holds (default 16), or disk; free one |
 | `Unsupported` | not possible on this machine or platform: read `detail`, use another machine |
 | `Unavailable` | a machine, worker or server cannot be reached: start it, or fix its address |

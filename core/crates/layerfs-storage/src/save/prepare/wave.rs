@@ -2,24 +2,17 @@
 use super::{super::state::State, source::WaveSource};
 use crate::{
     encoding::{
-        delta::{
-            read::{BodyCaches, ChainCounters, Resolver},
-            select::prepare_full,
-        },
+        delta::read::{BodyCaches, ChainCounters, Resolver},
         pool::{program_page::is_program_role, read::PooledCaches, PoolReader},
-        CompressionWorkspace, EncodedRecord,
     },
     error::{StorageError, StorageResult},
     location::{ObjectLocation, Source},
     policy::READ_OBJECT_LIMIT,
     read::hint_failure,
-    save::SaveProfile,
+    save::select::counters::LocateSite,
 };
 use layerfs_content::{FinalizedObject, ObjectId, ObjectRole};
 use std::collections::{BTreeMap, BTreeSet};
-
-pub(crate) type PrecomputedFull = (StorageResult<EncodedRecord>, SaveProfile);
-
 impl State<'_> {
     pub(crate) fn reserve_packs(&mut self, required: usize) -> StorageResult<()> {
         if required as i64 <= self.pack_end.saturating_sub(self.next_pack) {
@@ -67,6 +60,12 @@ impl State<'_> {
         self.flush_signatures()?;
         drop(flush);
         self.register_ready(false)?;
+        // Held objects are selected against their bases' acknowledged
+        // representations (`select/representation.rs`): a captured wave is
+        // only sent above, so the waves in flight land first.
+        if !self.deferred.is_empty() {
+            self.land()?;
+        }
         self.readmit_deferred()
     }
     /// Seals the lanes that hold the bases of the held objects, so the next
@@ -98,11 +97,15 @@ impl State<'_> {
             .flat_map(|(object, base)| [object.id(), *base])
             .collect();
         let ids: Vec<ObjectId> = ids.into_iter().collect();
-        for slice in ids.chunks(READ_OBJECT_LIMIT / 2) {
-            self.storage.source.locate(slice)?;
+        {
+            let storage = self.storage;
+            let _site = storage.source.locate_site(LocateSite::Readmit);
+            for slice in ids.chunks(READ_OBJECT_LIMIT / 2) {
+                self.storage.source.locate(slice)?;
+            }
         }
         for (object, base) in &held {
-            self.place(object, Some(*base), None)?;
+            self.place(object, Some(*base))?;
         }
         Ok(())
     }
@@ -113,6 +116,9 @@ impl State<'_> {
         if objects.is_empty() {
             return Ok(());
         }
+        // Shared with the encode workers, which may still hold a slice of
+        // it after admission leaves (`ahead.rs`).
+        let objects: std::sync::Arc<[FinalizedObject]> = objects.into();
         self.storage.source.begin_demand(false);
         let mut prepared = BTreeMap::<ObjectId, usize>::new();
         let mut start = 0;
@@ -124,7 +130,20 @@ impl State<'_> {
             // before their pages are admitted, each then located alone.
             let membership = self.storage.work.span(super::super::Stage::Membership);
             let (end, ids) = demand(&objects, start);
-            self.storage.source.locate(&ids)?;
+            // The slice is cut as before; the ids this Save holds itself are
+            // answered from memory, not located (#414).
+            let named = ids.len();
+            let ids: Vec<ObjectId> = ids
+                .into_iter()
+                .filter(|id| !self.packer.holds(*id) && !self.deferred.holds(*id))
+                .collect();
+            self.profile.index.membership_own += (named - ids.len()) as u64;
+            self.profile.index.membership_located += ids.len() as u64;
+            {
+                let storage = self.storage;
+                let _site = storage.source.locate_site(LocateSite::Membership);
+                self.storage.source.locate(&ids)?;
+            }
             // The stored bases, none of them private to the Save, of each
             // object that is not stored itself (an exact reuse reads none).
             let fetch = &self.storage.source;
@@ -148,145 +167,31 @@ impl State<'_> {
             // never needs. When the provider batches chains (#758), the
             // objects are admitted a page at a time: one group read holds
             // their bases' chains, consumed before the next.
-            let mut index = start;
-            while index < end {
-                let admission = self.storage.work.span(super::super::Stage::Admission);
-                let pages = bases[index - start..].iter().map(Vec::as_slice);
-                let next = match self.storage.source.page(pages, &mut self.packs)? {
-                    0 => end,
-                    covered => index + covered,
-                };
-                let page = &bases[index - start..next - start];
-                self.verify_bases(&objects[index..next], page)?;
-                let mut precomputed = self.precompute_full(&objects, index, next, &prepared)?;
-                for at in index..next {
-                    self.prepare_bases(&objects[at..next], &page[at - index..])?;
-                    let pre = precomputed.get_mut(at - index).and_then(Option::take);
-                    self.admit(&objects, at, &mut prepared, pre)?;
+            // Workers encode the slice's FULL records while it is admitted
+            // (`ahead.rs`).
+            self.with_encode_ahead(&objects, start..end, |state| {
+                let mut index = start;
+                while index < end {
+                    let admission = state.storage.work.span(super::super::Stage::Admission);
+                    let pages = bases[index - start..].iter().map(Vec::as_slice);
+                    let next = match state.storage.source.page(pages, &mut state.packs)? {
+                        0 => end,
+                        covered => index + covered,
+                    };
+                    let page = &bases[index - start..next - start];
+                    state.verify_bases(&objects[index..next], page)?;
+                    for at in index..next {
+                        state.prepare_bases(&objects[at..next], &page[at - index..])?;
+                        state.admit(&objects, at, &mut prepared)?;
+                    }
+                    drop(admission);
+                    index = next;
                 }
-                drop(admission);
-                index = next;
-            }
+                Ok(())
+            })?;
             start = end;
         }
         Ok(())
-    }
-    fn precompute_full(
-        &mut self,
-        objects: &[FinalizedObject],
-        index: usize,
-        next: usize,
-        prepared: &BTreeMap<ObjectId, usize>,
-    ) -> StorageResult<Vec<Option<PrecomputedFull>>> {
-        let mut results: Vec<Option<PrecomputedFull>> = (0..next - index).map(|_| None).collect();
-        if next - index < 8 {
-            return Ok(results);
-        }
-        let mut seen = BTreeSet::new();
-        let mut batch = Vec::new();
-        let mut bytes = 0usize;
-        for (at, object) in objects.iter().enumerate().take(next).skip(index) {
-            if !matches!(object.role(), ObjectRole::Chunk | ObjectRole::WholeFile) {
-                continue;
-            }
-            let id = object.id();
-            if prepared.contains_key(&id)
-                || !seen.insert(id)
-                || self.deferred.canonical(id).is_some()
-                || self.packer.pending(id)
-                || self.packer.location(id).is_some()
-                || !self.storage.source.located(std::iter::once(id)).is_empty()
-            {
-                continue;
-            }
-            bytes = bytes.saturating_add(object.canonical_len());
-            batch.push((at, object));
-        }
-        if batch.len() < 8 || bytes < 128 * 1024 {
-            return Ok(results);
-        }
-        let workers = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(4)
-            .clamp(2, 6)
-            .min(batch.len() / 4)
-            .max(1);
-        if workers <= 1 {
-            return Ok(results);
-        }
-        while self.encode_regions.len() < workers - 1 {
-            self.encode_regions
-                .push(CompressionWorkspace::new()?.into_region());
-        }
-        let capacities = self.storage.capacities();
-        let chunk_size = batch.len().div_ceil(workers);
-        let parts: Vec<&[(usize, &FinalizedObject)]> = batch.chunks(chunk_size).collect();
-        let mut encoded: Vec<Vec<(usize, StorageResult<EncodedRecord>, SaveProfile)>> =
-            parts.iter().map(|_| Vec::new()).collect();
-        let extra = parts.len() - 1;
-        let mut worker_regions: Vec<Option<Vec<u64>>> =
-            (0..extra).map(|_| self.encode_regions.pop()).collect();
-        let mut worker_results: Vec<StorageResult<()>> = (0..extra).map(|_| Ok(())).collect();
-        let encode_slice = |items: &[(usize, &FinalizedObject)],
-                            out: &mut Vec<(usize, StorageResult<EncodedRecord>, SaveProfile)>,
-                            ws: &mut CompressionWorkspace| {
-            out.reserve(items.len());
-            for &(at, object) in items {
-                let mut profile = SaveProfile::default();
-                let res = prepare_full(
-                    object.canonical(),
-                    object.role(),
-                    &capacities,
-                    ws,
-                    &mut profile,
-                );
-                out.push((at, res, profile));
-            }
-        };
-        let scope_res = std::thread::scope(|scope| -> StorageResult<()> {
-            let mut part_iter = parts.iter().zip(encoded.iter_mut());
-            let first = part_iter.next();
-            for (idx, ((items, out), (region_slot, res_slot))) in part_iter
-                .zip(worker_regions.iter_mut().zip(worker_results.iter_mut()))
-                .enumerate()
-            {
-                std::thread::Builder::new()
-                    .name(format!("layerfs-save-encode-{}", idx + 1))
-                    .spawn_scoped(scope, move || {
-                        let Some(region) = region_slot.take() else {
-                            *res_slot = Err(StorageError::Integrity("missing encode region"));
-                            return;
-                        };
-                        let mut ws = match CompressionWorkspace::in_region(region) {
-                            Ok(ws) => ws,
-                            Err(err) => {
-                                *res_slot = Err(err);
-                                return;
-                            }
-                        };
-                        encode_slice(items, out, &mut ws);
-                        *region_slot = Some(ws.into_region());
-                    })
-                    .map_err(StorageError::Io)?;
-            }
-            if let Some((items, out)) = first {
-                encode_slice(items, out, &mut self.compression);
-            }
-            Ok(())
-        });
-        for region in worker_regions.into_iter().flatten() {
-            self.encode_regions.push(region);
-        }
-        scope_res?;
-        for res in worker_results {
-            res?;
-        }
-        for group in encoded {
-            for (at, res, profile) in group {
-                results[at - index] = Some((res, profile));
-            }
-        }
-        Ok(results)
     }
     /// Admits `objects[index]`: a duplicate in the wave, an exact reuse or a
     /// new object offered for selection.
@@ -295,7 +200,6 @@ impl State<'_> {
         objects: &[FinalizedObject],
         index: usize,
         prepared: &mut BTreeMap<ObjectId, usize>,
-        precomputed: Option<PrecomputedFull>,
     ) -> StorageResult<()> {
         let object = &objects[index];
         if let Some(prior) = prepared.get(&object.id()).copied() {
@@ -318,16 +222,11 @@ impl State<'_> {
         }
         // Keep the allocation block, but check the operation that can consume
         // IDs rather than replacing a tail for an entire hypothetical wave.
-        self.place(object, None, precomputed)
+        self.place(object, None)
     }
     /// Places `object`, not seen before in its wave: an exact reuse, or a new
     /// object offered for selection (with `base`, a held one: `offer`).
-    fn place(
-        &mut self,
-        object: &FinalizedObject,
-        base: Option<ObjectId>,
-        precomputed: Option<PrecomputedFull>,
-    ) -> StorageResult<()> {
+    fn place(&mut self, object: &FinalizedObject, base: Option<ObjectId>) -> StorageResult<()> {
         if self.packer.pending(object.id()) {
             let required = self.packer.finish_pack_bound();
             self.reserve_packs(required)?;
@@ -344,7 +243,12 @@ impl State<'_> {
             signatures: &self.signatures,
             values: &self.values,
         };
-        if let Some(location) = view.location(object.id(), i64::MAX)? {
+        let reused = {
+            let storage = self.storage;
+            let _site = storage.source.locate_site(LocateSite::Admission);
+            view.location(object.id(), i64::MAX)?
+        };
+        if let Some(location) = reused {
             // Exact reuse trusts the content address (owner, 2026-10-19;
             // #352 record 034 A-1): the id is the hash of the canonical
             // bytes, so a stored object with this id, role and length is
@@ -372,7 +276,7 @@ impl State<'_> {
             // One new object group plus every currently unfinished group/queue.
             let required = self.packer.finish_pack_bound() + 1;
             self.reserve_packs(required)?;
-            self.offer(object, base, precomputed)?;
+            self.offer(object, base)?;
         }
         Ok(())
     }

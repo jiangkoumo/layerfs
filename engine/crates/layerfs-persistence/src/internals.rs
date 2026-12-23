@@ -25,10 +25,32 @@ pub use crate::backend::sqlite::compact::{
 };
 pub use crate::gc::compact::{cap_delta_references, DELTA_BASE_REFERENCES_CAP};
 pub use crate::history::spill::{Space, BUDGET_BYTES, LEAST_BUDGET_BYTES};
+pub use crate::storage::pack_spill::{room as pack_spill_room, spilled_bytes as pack_spill_bytes};
 pub use crate::upgrade::chain::{
     check_chain as upgrade_check_chain, plan as upgrade_plan, run as upgrade_run,
     Step as UpgradeStep,
 };
+
+/// [`crate::MergeScratch::pack_spills`] with a process budget of
+/// `process_bytes` instead of `SPILL_PROCESS_BYTES` (#414).
+pub fn pack_spills_within(
+    scratch: &crate::MergeScratch,
+    process_bytes: usize,
+) -> Option<std::sync::Arc<dyn layerfs_storage::port::PackSpills>> {
+    scratch.pack_spills_within(process_bytes)
+}
+
+/// What a new pack spill file in `directory` names itself in its refusals
+/// (#414: "pack spill", not "merge spill").
+pub fn pack_spill_label(
+    directory: &std::path::Path,
+) -> Result<&'static str, layerfs_storage::port::PersistenceError> {
+    let folder = crate::storage::pack_spill::PackSpillFolder {
+        directory: directory.into(),
+        process_bytes: 0,
+    };
+    folder.file().map(|file| file.spill.what())
+}
 
 /// Last recorded failure from a Store's SQLite WAL checkpointer thread, if any.
 #[cfg(feature = "store-fault")]
@@ -117,6 +139,13 @@ pub fn decode_hint_block(
 /// Store's barrier from other Stores' in a shared database.
 pub fn postgresql_barrier_key(schema: &str) -> (i32, i32) {
     crate::backend::postgresql::session::profile::barrier_key(schema)
+}
+
+/// The PostgreSQL inode value block read's text for the Store schema
+/// `schema` (`postgresql::metadata::values::values_sql`), so a test can
+/// explain its plans and run it against an oracle.
+pub fn postgresql_values_sql(schema: &str) -> String {
+    crate::backend::postgresql::metadata::values::values_sql(schema)
 }
 
 /// One pipelined flight on the session of `handles`
@@ -284,18 +313,28 @@ pub fn postgresql_upgrade_steps() -> (Vec<StepData>, i64) {
 /// frozen target source and the source this build's schema constants write.
 pub fn postgresql_target_and_current_source(acquisition: bool) -> (String, String) {
     (
-        crate::backend::postgresql::upgrade::frozen::source_v6(acquisition),
+        crate::backend::postgresql::upgrade::frozen::source_v7(acquisition),
         crate::backend::postgresql::schema::recorded_source(acquisition),
     )
 }
 
 /// The frozen PostgreSQL column definitions of a schema-3 Store and of one
-/// the chain 3 -> 4 -> 5 -> 6 brought to the latest schema.
+/// the chain 3 -> 4 -> 5 -> 6 -> 7 brought to the latest schema.
 pub fn postgresql_step_columns(acquisition: bool) -> (String, String) {
     use crate::backend::postgresql::upgrade::frozen;
     (
         frozen::columns_v3(acquisition),
-        frozen::columns_v6(acquisition, true),
+        frozen::columns_v7(acquisition, true),
+    )
+}
+
+/// The frozen schema-6 PostgreSQL source and the column definitions of a
+/// fresh schema-6 Store (the shape step 6 -> 7 recognizes as `"6"`).
+pub fn postgresql_v6_source_and_columns(acquisition: bool) -> (String, String) {
+    use crate::backend::postgresql::upgrade::frozen;
+    (
+        frozen::source_v6(acquisition),
+        frozen::columns_v6(acquisition, false),
     )
 }
 

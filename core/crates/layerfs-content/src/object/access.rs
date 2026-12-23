@@ -14,11 +14,87 @@
 //! overrides the scoped form, so that work is a named child of the caller's span
 //! instead of being merged into the caller's own duration. The Store bridge in
 //! `layerfs-storage` is exactly such a provider.
+//!
+//! A caller that checks an answer against the ids it asked for may instead
+//! ask for [`VerifiedObject`]s: `read_verified_batch`,
+//! `read_verified_batch_within` and `read_verified_each`. Their defaults
+//! read the bytes and verify each against its id; a provider that already
+//! hashes what it returns, as the Store bridge does, overrides them and
+//! hands that result on, so the bytes are hashed once.
+//!
+//! A reader that keeps what it read, a cache above a provider, asks the
+//! `read_canonical_shared_*` forms instead (#393). They answer the same
+//! bytes as one reference-counted body, so a reader that finds an object
+//! there takes a reference to it and copies nothing. Their defaults wrap
+//! what the ordinary forms return; a provider that hands back fresh bytes
+//! implements none of them.
 
 use layerfs_telemetry::timer::TimingScope;
 
+use std::cell::Cell;
+use std::ops::Range;
+use std::sync::Arc;
+
 use crate::error::{ContentError, ContentResult};
-use crate::object::ObjectId;
+use crate::object::{ObjectId, VerifiedObject};
+
+thread_local! {
+    /// Objects hashed by a default verified-read fallback on this thread
+    /// (when a provider did not override `read_verified_*` / `read_siblings_verified`).
+    static DEFAULT_VERIFIED_FALLBACKS: Cell<u64> = const { Cell::new(0) };
+}
+
+/// Objects verified by a default verified-read fallback on the current thread.
+pub fn default_verified_fallbacks() -> u64 {
+    DEFAULT_VERIFIED_FALLBACKS.with(Cell::get)
+}
+
+/// Verifies one plain-byte answer in a default verified-read fallback and
+/// records that fallback on the current thread.
+pub fn verify_default_fallback(
+    expected: ObjectId,
+    bytes: Vec<u8>,
+) -> ContentResult<VerifiedObject> {
+    DEFAULT_VERIFIED_FALLBACKS.with(|count| count.set(count.get().saturating_add(1)));
+    VerifiedObject::verify(expected, bytes)
+}
+
+/// A range of one canonical body, shared with every other holder of it
+/// (#393): a reply keeps the bytes its object was read into, which the
+/// provider's cache holds too, instead of a copy of the range.
+#[derive(Clone, Debug)]
+pub struct SharedSlice {
+    body: Arc<Vec<u8>>,
+    range: Range<usize>,
+}
+
+impl SharedSlice {
+    /// `range` of `body`, or `None` when the range leaves the body.
+    pub fn new(body: Arc<Vec<u8>>, range: Range<usize>) -> Option<Self> {
+        body.get(range.clone())?;
+        Some(Self { body, range })
+    }
+
+    /// The range's bytes.
+    pub fn as_slice(&self) -> &[u8] {
+        &self.body[self.range.clone()]
+    }
+
+    /// The whole body the range is a slice of.
+    pub fn body(&self) -> &Arc<Vec<u8>> {
+        &self.body
+    }
+}
+
+impl From<Vec<u8>> for SharedSlice {
+    fn from(body: Vec<u8>) -> Self {
+        let end = body.len();
+        Self {
+            body: Arc::new(body),
+            range: 0..end,
+        }
+    }
+}
 
 /// Reads authenticated canonical objects for a construction or a logical read.
 ///
@@ -79,6 +155,19 @@ pub trait AuthenticatedObjects {
         Ok(None)
     }
 
+    /// Locates `ids` in one bounded demand ahead of their reads, so that
+    /// the reads that follow send no locate of their own (#355, a merge
+    /// walk's window of directory listings). It reads and keeps no object
+    /// bytes beyond what the provider's existing bounded caches keep, and
+    /// it is advisory: a later read of any id answers exactly as it would
+    /// without it. Its failure is the caller's, as a failed read's is, and
+    /// is never followed by a second attempt. Default: nothing, the answer
+    /// of a provider whose locate is a function call or that has none.
+    fn prelocate(&self, ids: &[ObjectId]) -> ContentResult<()> {
+        let _ = ids;
+        Ok(())
+    }
+
     /// [`Self::read_canonical_batch_scoped`] of objects whose canonical
     /// lengths add up to at most `bytes`, refused when they do not. A
     /// provider that knows its lengths before it fetches refuses there;
@@ -90,8 +179,118 @@ pub trait AuthenticatedObjects {
         scope: TimingScope<'_>,
     ) -> ContentResult<Vec<Vec<u8>>> {
         let values = self.read_canonical_batch_scoped(ids, scope)?;
-        within(&values, bytes)?;
+        within(values.iter().map(|value| value.len()), bytes)?;
         Ok(values)
+    }
+
+    /// [`Self::read_canonical_batch`] as bodies every reader of them shares
+    /// (#393). A provider that keeps what it read overrides this and hands on
+    /// its own body; the default wraps the body the read returned.
+    fn read_canonical_shared_batch(&self, ids: &[ObjectId]) -> ContentResult<Vec<Arc<Vec<u8>>>> {
+        Ok(self
+            .read_canonical_batch(ids)?
+            .into_iter()
+            .map(Arc::new)
+            .collect())
+    }
+
+    /// [`Self::read_canonical_batch_scoped`] as [`Self::read_canonical_shared_batch`]
+    /// gives the bodies.
+    fn read_canonical_shared_batch_scoped(
+        &self,
+        ids: &[ObjectId],
+        scope: TimingScope<'_>,
+    ) -> ContentResult<Vec<Arc<Vec<u8>>>> {
+        Ok(self
+            .read_canonical_batch_scoped(ids, scope)?
+            .into_iter()
+            .map(Arc::new)
+            .collect())
+    }
+
+    /// [`Self::cached_canonical_batch`] as [`Self::read_canonical_shared_batch`]
+    /// gives the bodies.
+    fn cached_canonical_shared_batch(
+        &self,
+        ids: &[ObjectId],
+        bytes: usize,
+    ) -> ContentResult<Vec<Option<Arc<Vec<u8>>>>> {
+        Ok(self
+            .cached_canonical_batch(ids, bytes)?
+            .into_iter()
+            .map(|value| value.map(Arc::new))
+            .collect())
+    }
+
+    /// [`Self::read_canonical_batch_within`] as [`Self::read_canonical_shared_batch`]
+    /// gives the bodies.
+    fn read_canonical_shared_batch_within(
+        &self,
+        ids: &[ObjectId],
+        bytes: usize,
+        scope: TimingScope<'_>,
+    ) -> ContentResult<Vec<Arc<Vec<u8>>>> {
+        let values = self.read_canonical_batch_within(ids, bytes, scope)?;
+        Ok(values.into_iter().map(Arc::new).collect())
+    }
+
+    /// [`Self::read_canonical`] as [`Self::read_canonical_shared_batch`] gives
+    /// the bodies.
+    fn read_canonical_shared(&self, id: ObjectId) -> ContentResult<Arc<Vec<u8>>> {
+        let mut values = self.read_canonical_shared_batch(std::slice::from_ref(&id))?;
+        if values.len() != 1 {
+            return Err(ContentError::BatchCardinality {
+                requested: 1,
+                returned: values.len(),
+            });
+        }
+        values.pop().ok_or(ContentError::BatchCardinality {
+            requested: 1,
+            returned: 0,
+        })
+    }
+
+    /// [`Self::read_canonical_scoped`] as [`Self::read_canonical_shared_batch_scoped`]
+    /// gives the bodies.
+    fn read_canonical_shared_scoped(
+        &self,
+        id: ObjectId,
+        scope: TimingScope<'_>,
+    ) -> ContentResult<Arc<Vec<u8>>> {
+        let mut values =
+            self.read_canonical_shared_batch_scoped(std::slice::from_ref(&id), scope)?;
+        if values.len() != 1 {
+            return Err(ContentError::BatchCardinality {
+                requested: 1,
+                returned: values.len(),
+            });
+        }
+        values.pop().ok_or(ContentError::BatchCardinality {
+            requested: 1,
+            returned: 0,
+        })
+    }
+
+    /// [`Self::read_canonical_batch`] as objects that carry the identity
+    /// their bytes were hashed to ([`VerifiedObject`]), in demand order and
+    /// with exact cardinality. The default verifies each answer against its
+    /// id; a provider that already hashes what it returns overrides this and
+    /// hands its own result on.
+    fn read_verified_batch(&self, ids: &[ObjectId]) -> ContentResult<Vec<VerifiedObject>> {
+        let values = self.read_canonical_batch(ids)?;
+        verified(ids, values)
+    }
+
+    /// [`Self::read_canonical_batch_within`] as [`VerifiedObject`]s, as
+    /// [`Self::read_verified_batch`] gives them.
+    fn read_verified_batch_within(
+        &self,
+        ids: &[ObjectId],
+        bytes: usize,
+        scope: TimingScope<'_>,
+    ) -> ContentResult<Vec<VerifiedObject>> {
+        let values = self.read_canonical_batch_within(ids, bytes, scope)?;
+        verified(ids, values)
     }
 
     /// Reads one object; a point read is a one-ID batch.
@@ -122,6 +321,27 @@ pub trait AuthenticatedObjects {
     /// one demand overrides it and says so in [`Self::reads_each_at_once`].
     fn read_canonical_each(&self, ids: &[ObjectId]) -> ContentResult<Vec<ContentResult<Vec<u8>>>> {
         Ok(ids.iter().map(|id| self.read_canonical(*id)).collect())
+    }
+
+    /// [`Self::read_canonical_each`] as [`VerifiedObject`]s: one result per
+    /// requested object, and an object whose bytes do not verify against its
+    /// id is that object's own error, as its failed read is.
+    fn read_verified_each(
+        &self,
+        ids: &[ObjectId],
+    ) -> ContentResult<Vec<ContentResult<VerifiedObject>>> {
+        let values = self.read_canonical_each(ids)?;
+        if values.len() != ids.len() {
+            return Err(ContentError::BatchCardinality {
+                requested: ids.len(),
+                returned: values.len(),
+            });
+        }
+        Ok(values
+            .into_iter()
+            .zip(ids)
+            .map(|(value, id)| value.and_then(|bytes| verify_default_fallback(*id, bytes)))
+            .collect())
     }
 
     /// Whether [`Self::read_canonical_each`] serves its objects in one
@@ -158,11 +378,25 @@ pub trait AuthenticatedObjects {
     }
 }
 
-/// Refuses `values` whose canonical bytes add up to more than `bytes`.
-fn within(values: &[Vec<u8>], bytes: usize) -> ContentResult<()> {
-    let total = values
-        .iter()
-        .try_fold(0_usize, |total, value| total.checked_add(value.len()))
+/// `values` as the verified objects of `ids`: one answer per id, each
+/// checked against the id demanded for it.
+fn verified(ids: &[ObjectId], values: Vec<Vec<u8>>) -> ContentResult<Vec<VerifiedObject>> {
+    if values.len() != ids.len() {
+        return Err(ContentError::BatchCardinality {
+            requested: ids.len(),
+            returned: values.len(),
+        });
+    }
+    ids.iter()
+        .zip(values)
+        .map(|(id, bytes)| verify_default_fallback(*id, bytes))
+        .collect()
+}
+
+/// Refuses values whose canonical bytes add up to more than `bytes`.
+fn within(mut lengths: impl Iterator<Item = usize>, bytes: usize) -> ContentResult<()> {
+    let total = lengths
+        .try_fold(0_usize, |total, length| total.checked_add(length))
         .ok_or(ContentError::LengthOverflow)?;
     if total > bytes {
         return Err(ContentError::ObjectLimitExceeded {

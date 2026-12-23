@@ -18,7 +18,7 @@ tree with decided conflicts.
 
 ```text
         engine: Store calls                   engine: Commit
-   fs.diff_files, fs.blame,             merge-on-commit (Workspace
+   fs.diff_files, file.blame,           merge-on-commit (Workspace
    branch.diff_*, branch.merge          Commit onto a moved head)
           |               |                        |
           v               v                        v
@@ -49,7 +49,7 @@ Both modules work on checked immutable roots and open no database
 | --- | --- | --- | --- |
 | `branch.diff_commits`, `branch.diff_branches` | `Plan::make`, `ChangeWalk`, `Memo`, `same_file_bytes` | one page of path pairs, resumable by cursor | [`compare/diff.rs`](../../../../engine/crates/layerfs-store-service/src/filesystem/compare/diff.rs) |
 | `fs.diff_files` | `line_diff`, `same_file_bytes` | `Equal`, `Text` lines or a binary verdict | same |
-| `fs.blame` | `match_lines` | line origins | [`text/blame.rs`](../../../../engine/crates/layerfs-store-service/src/filesystem/text/blame.rs) |
+| `file.blame` | `match_lines_with_exactness` | line origins and comparison coverage | [`text/blame.rs`](../../../../engine/crates/layerfs-store-service/src/filesystem/text/blame.rs) |
 | `branch.merge` | `unit_changes`, `decide_units`, `revert_units`, `merge_roots`, `stamp_branch_merge` | merged root with destination-relative file and folder times, or `Conflict` and nothing created | [`history/branch.rs`](../../../../engine/crates/layerfs-store-service/src/history/branch.rs), [`history/merge_units.rs`](../../../../engine/crates/layerfs-store-service/src/history/merge_units.rs) |
 
 The same timestamp pass prepares Layer publication roots. Full Store verification
@@ -79,6 +79,7 @@ cover is not installed at all, clean or conflicted (`LiveConflict`,
 | Function | Answers | Source |
 | --- | --- | --- |
 | `difference::<F>` | every differing key in key order; counts `pages_read`, `pages_shared`, `rows_compared` | [`pages.rs`](../../../../core/crates/layerfs-content/src/compare/pages.rs) |
+| `Difference::seek` | skips every key below a key without reading it: pages wholly before it are dropped, a page opened later keeps only rows at or after it | same |
 | `TreeTable::open` | one root decoded once: its `FilesystemRoot` and inode table | [`tree.rs`](../../../../core/crates/layerfs-content/src/compare/tree.rs) |
 | `inode_changes` / `inode_differences` | inodes whose value differs, ignoring / including reference count and metadata form | same |
 | `binding_changes`, `new_bindings` | names whose binding differs; bindings only `right` holds | same |
@@ -94,8 +95,10 @@ only the following pages whose largest key is at most the key before that
 page (its hidden pages hold only larger keys, so none can share an
 identity); when both fronts open at one level, both sides' pages go in one
 demand (#810). `logical_size_and_directories` counts a root's logical size
-and notes its changed directories in the same walk. `same_inode` compares decoded portable metadata, so a root-form
-and an inline row of equal metadata are equal.
+and notes its changed directories in the same walk. `same_inode` compares the whole attribute set: two root forms are equal
+only as one canonical attribute tree, so an opaque attribute change is a
+change, and a root form equals an inline row only when its tree holds just
+mode and mtime with the inline values (one page read, values read only then).
 
 ### One path across versions
 
@@ -176,6 +179,7 @@ hint can make naming give up, never give a wrong path.
 | --- | --- | --- |
 | `ChangeWalk::planned` | only directories on a path to a changed inode, or whose listing or ID differs | [`changes.rs`](../../../../core/crates/layerfs-content/src/compare/changes.rs) |
 | `ChangeWalk::full` | both trees, listings merged by name in windows | same |
+| `ChangeWalk::prelocating` | a full walk whose caller enters every folder: each listing window (64 names) prelocates its folders' listings, both sides, in one demand (#355; the merge time phase's derived-artifact walk) | same |
 | `enter_from(pair, from)` | a resumed page: names at or after `from` | same |
 
 A plan depends only on the two immutable roots, so the engine keeps plans by
@@ -197,14 +201,19 @@ inode facts.
 | `same_file_bytes` | equal bytes whatever the roots: shared extents are skipped, unshared bytes compared in 256 KiB windows up to the first difference; a file edited away and back has its old bytes under another root | [`bytes.rs`](../../../../core/crates/layerfs-content/src/compare/bytes.rs) |
 | `same_file_bytes_within`, `same_content` | the same within `limit` bytes; larger files with different roots answer `false` | same |
 | `as_text`, `lines` | UTF-8 with no NUL, else binary; split on every `\n` | [`text.rs`](../../../../core/crates/layerfs-content/src/compare/text.rs) |
-| `line_diff`, `match_lines` | longest common subsequence, removals before additions on ties; `match_lines` serves merge and blame | same |
+| `line_diff`, `match_lines` | longest common subsequence with removals before additions on ties | same |
+| `match_lines_with_exactness` | the same line mapping with a flag indicating whether all two-sided gaps fit the shared table budget | same |
 | `Memo` | wraps a reader for one comparison; an `ObjectLru` of 256 objects, so the least recently used go first and never one the current demand uses; upper pages stay because every lookup uses them | [`memo.rs`](../../../../core/crates/layerfs-content/src/compare/memo.rs) |
 
 A diff whose `(m + 1)(n + 1)` table exceeds 2^20 cells keeps the common
-prefix and suffix, matches the middle's lines that occur once on each side,
-and diffs each gap alone within the same budget. A gap past it is one removed
-block then one added block: a merge conflicts there, and blame gives those
-lines to the newer version.
+prefix and suffix. If the trimmed middle still exceeds the budget, the diff
+builds ordered unique-line anchors once and compares the gaps between them.
+A two-sided gap that exceeds the remaining budget becomes a removed block
+followed by an added block. Blame assigns the added lines to the newer
+version. Merge reports a conflict when both sides change the same chunk
+differently. Identical edits merge cleanly.
+The mapping still includes matches in later gaps. A pure insertion or
+deletion spends no table cells and remains exact.
 
 ## Invariants
 

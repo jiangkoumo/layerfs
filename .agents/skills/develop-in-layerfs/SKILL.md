@@ -67,7 +67,7 @@ closes every Sandbox and mount on that machine, other agents' too.
 | **doctor** | a read-only health check: `home doctor`, `store doctor <store>`, `sandbox doctor <sandbox>` |
 | **task Branch** | the Branch one task works on; kept after delivery as the record |
 | **build Branch** | a Branch of the project `<build-store>/<name>` in a separate build Store, named like the source project, that holds build output, kept warm from task to task |
-| **plumbing Branch** | a short-lived Branch for one step (`<task>-pub`, `sync-…`, `push-…`, `check-…`); its maker removes it when done |
+| **plumbing Branch** | a Branch for one step (`<task>-pub`, `sync-…`, `push-…`, `check-…`); kept after its step, as every Branch is |
 | **export** | a copy of a Branch's committed tree, or of one folder of it, in a folder on this computer (`project export`): what a program or a check that must run here reads. Never edited; made again after each Commit |
 
 ## Placeholders
@@ -81,7 +81,7 @@ closes every Sandbox and mount on that machine, other agents' too.
 | `<ws>` | a Workspace, `<sandbox>:<name>` | `work:fix-parser` |
 | `<machine>` | a machine name | `docker` |
 | `<commit>` | a Commit id, or a prefix of 8 or more characters | `3290782a` |
-| `<build>` | a build Branch, named after its builder, not the task | `b1` |
+| `<build>` | the build Branch of `main` that tasks mount and discard, never named after a task | `b1` |
 | `<scratch>` | your own scratch folder on this computer (absolute) | `/tmp/agent-1` |
 
 ## The caller
@@ -122,20 +122,30 @@ The user decides. Propose these with their cost, and record the answers
   ([Rust example](examples/rust-layerfs.md)).
 - **Rust (cargo): already decided.** Two Stores, one for the source and one
   for build output, and one stripped build of `main` with its test
-  executables kept, saved once per new `main`, that every task mounts warm
-  and discards. Propose it as the default; do not measure the alternatives
-  again. On LayerFS's own 23-crate workspace (2026-12-13) a check with no
-  change took 5 s on a fresh mount (466 s with the test executables
-  pruned), and each new `main` stored about 136 MB; time your own first
-  build and record it ([Rust example](examples/rust-layerfs.md),
-  [measurements](experiments/rust-build-shape.md)).
+  executables kept, saved after `main` moves, at most once a day on a busy
+  project. Every task mounts it warm, keeps that mount from its first build
+  to its last, and discards it: a task never saves its build. Propose it as
+  the default; do not measure the alternatives again. On LayerFS's own
+  23-crate workspace a check with no change took 5 s on a fresh mount (466 s
+  with the test executables pruned, 2026-12-13); a Save stored 136 MB after
+  a one-crate change (2026-12-13), and 0.47–0.97 GB after 11 hours to four
+  days of merges (2026-12-17). Most merges reach a low crate, which relinks
+  nearly every test executable: over half of 55 merges would each rewrite
+  at least 75% of them, and a day of merges about 97% (estimated), so a
+  Save after every merge repeats most of a Save's work many times a day.
+  Time your own first build and record it
+  ([Rust example](examples/rust-layerfs.md),
+  [measurements](experiments/rust-build-shape.md),
+  [Save cadence](experiments/build-save-reuse.md)).
 
 ## Rules
 
 1. **Commit what must be kept.** Mounts and Sandboxes are disposable: their
    uncommitted work ends with them, and a machine restart closes every mount
-   in the Sandbox. Commit often; unmount at the end of every step; a mount
-   costs under a second. Delete what the next build will not reuse
+   in the Sandbox. Commit often; unmount at the end of every step (a task's
+   build mount ends with the task:
+   [Rust example](examples/rust-layerfs.md#a-tasks-build)); a mount costs
+   under a second. Delete what the next build will not reuse
    *before* committing; a Commit keeps what it recorded.
 2. **A `file` call sees Commits only; a mount sees its Branch only at its
    next commit.** After `file` edits, run `workspace commit <ws> -m sync` or
@@ -150,8 +160,9 @@ The user decides. Propose these with their cost, and record the answers
 4. **Every build on reused output starts with the freshness step.** After a
    merge or fork, changed files can look older than the build output, and a
    build tool that compares file times takes stale output as fresh. Touch
-   what changed since the last build, in the source mount; never
-   `workspace commit` that mount afterwards
+   what changed since the last build (and, on output kept mounted from
+   round to round, since any earlier round's source), in the source mount;
+   never `workspace commit` that mount afterwards
    ([work](references/work.md#freshness)).
 5. **Test a little per change, everything once per new `main`.** Per change:
    a compile check and one filtered test target. The full suite: once after
@@ -181,9 +192,14 @@ The user decides. Propose these with their cost, and record the answers
      already exists.
    - Replace or patch a file with `--unchanged-since <commit>`, the Commit
      you read it at (`file read --json` answers it as `commit`): refused
-     `Conflict` if the file changed since. `--expected <head>` only on a
-     build without `--unchanged-since` ([your build](#your-build)): on a
-     busy Branch it refuses for every unrelated Commit.
+     `Conflict` if the file changed between that Commit and the head the
+     call starts from. A Commit that lands while the call runs is merged
+     with it, a text file line by line, and the answer says `merged: true`:
+     only a change to the same lines (or to a binary or oversized file) is
+     refused. `--expected <head>` only on a build without
+     `--unchanged-since` ([your build](#your-build)): on a busy Branch it
+     refuses for every unrelated Commit, and a file call checks it only
+     when it starts, as it does `--unchanged-since`.
    - On `Conflict`, read the file again and redo the change.
    - `file edit` needs no guard: its old text must still be there.
 10. **Check that every write landed before the next step.** A refused write
@@ -250,8 +266,9 @@ Repeat 2 and 3 until it passes, then [deliver](references/deliver.md) and
 - **Never pass `--force`** to `branch publish`, `workspace commit`,
   `sandbox remove`, or to `workspace mount` in a shared Sandbox: each one
   discards someone's work.
-- **Never remove a Branch, compact or upgrade a Store** unless the user asks.
-  You may remove a plumbing Branch you made.
+- **Never remove a Branch, compact or upgrade a Store** unless the user asks,
+  plumbing Branches you made included: every Branch is the record. A taken
+  name needs a fresh one (`-2`, the date, the head).
 - **Never put a password on a command line.** Use `--password-stdin`.
 - **Exit 3 means the outcome is unknown.** Read the state (`branch get`,
   `workspace status`) before running the call again.

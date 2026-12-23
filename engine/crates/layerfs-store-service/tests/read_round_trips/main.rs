@@ -12,6 +12,8 @@ mod fault_kill;
 #[path = "../support/fault/proxy.rs"]
 mod fault_proxy;
 mod large;
+mod level_chunks;
+mod level_refusals;
 mod lww_load;
 mod marker_scan;
 #[allow(dead_code)]
