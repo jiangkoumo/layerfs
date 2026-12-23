@@ -7,16 +7,25 @@ use layerfs_sandbox::route::machine::Host;
 use layerfs_sandbox::Unmounted;
 use std::path::{Path, PathBuf};
 
+/// What a gone daemon's Workspace unmount reclaims: its record so the call
+/// can persist the terminal receipt, the reclaimed Store and any handed
+/// mount intents.
+pub(super) struct Reclaimed {
+    pub(super) file: PathBuf,
+    pub(super) record: WorkspaceRecord,
+    pub(super) store: String,
+    pub(super) handed: Vec<layerfs_sandbox::lifecycle::mount_intents::Bound>,
+}
+
 /// One-root §3.4a: when the recorded daemon of the Store of the Workspace
 /// record `matches` picks is definitively gone (its endpoint refuses, or
 /// another daemon answers there), its Workspaces are closed now, as
-/// placement closes them (`serve::reclaim_daemon`), returning that matched
-/// record so unmount can persist its terminal receipt.
+/// placement closes them (`serve::reclaim_daemon`).
 pub(super) fn reclaim_if_gone(
     host: &Host,
     directory: &Path,
     matches: impl Fn(&WorkspaceRecord) -> bool,
-) -> Result<Option<(PathBuf, WorkspaceRecord)>, SdkRefusal> {
+) -> Result<Option<Reclaimed>, SdkRefusal> {
     use layerfs_sandbox::route::daemon::channel::pool::{Heard, ANSWER_WAIT};
     let records = layerfs_sandbox::record::discovery::workspaces(directory)?;
     let Some((ws_file, record)) = records.into_iter().find(|(_, record)| matches(record)) else {
@@ -27,8 +36,13 @@ pub(super) fn reclaim_if_gone(
     };
     match layerfs_sandbox::record::discovery::answer(directory, &store, ANSWER_WAIT)? {
         Some(Heard::Gone(_)) => {
-            layerfs_sandbox::lifecycle::serve::reclaim_daemon(host, &store)?;
-            Ok(Some((ws_file, record)))
+            let handed = layerfs_sandbox::lifecycle::serve::reclaim_daemon_handed(host, &store)?;
+            Ok(Some(Reclaimed {
+                file: ws_file,
+                record,
+                store,
+                handed,
+            }))
         }
         _ => Ok(None),
     }

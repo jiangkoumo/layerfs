@@ -107,12 +107,6 @@ impl From<Vec<u8>> for SharedSlice {
 /// record outside this reader's visibility, a capacity refusal - reports
 /// [`ContentError::ProviderFailure`] so the two classes stay distinguishable.
 pub trait AuthenticatedObjects {
-    /// Whether upstream already verified `ObjectId::for_bytes == id` on every
-    /// returned object, allowing caching layers to skip redundant re-hashing.
-    fn authenticates_upstream(&self) -> bool {
-        false
-    }
-
     /// Reads every requested object as one bounded grouped demand.
     fn read_canonical_batch(&self, ids: &[ObjectId]) -> ContentResult<Vec<Vec<u8>>>;
 

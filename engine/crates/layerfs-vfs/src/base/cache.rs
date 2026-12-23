@@ -841,9 +841,6 @@ impl Cache {
         let length = value.len();
         self.place(id, length, || value).unwrap_or(0)
     }
-    pub(crate) fn insert_owned(&mut self, id: ObjectId, value: Vec<u8>) -> u64 {
-        self.place(id, value.len(), || value).unwrap_or(0)
-    }
     /// Places one speculative small-file prefetch into the bounded FIFO
     /// probation segment (`<= capacity / 4`). Returns the number evicted.
     pub(crate) fn insert_probation(
