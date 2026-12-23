@@ -850,12 +850,14 @@ impl Fixture {
     }
 }
 
-/// Starts `count` paused `READ` requests across a helper connection so every
-/// `WorkerPool` thread (`4..=8`) is occupied inside `read_visit`.
-fn saturate_workers(addr: SocketAddr, handle: &[u8], count: usize, gate: &Arc<Gate>) -> RawClient {
+/// Starts `handles.len()` paused `READ` requests on distinct filehandles across
+/// a helper connection so every `WorkerPool` thread (`4..=8`) is occupied inside
+/// `read_visit` under per-filehandle serialization.
+fn saturate_workers(addr: SocketAddr, handles: &[Vec<u8>], gate: &Arc<Gate>) -> RawClient {
+    let count = handles.len();
     let mut helper = RawClient::connect(addr);
     let mut calls = Vec::with_capacity(count);
-    for i in 0..count {
+    for (i, handle) in handles.iter().enumerate() {
         calls.push(encode_read(9000 + i as u32, handle, 0, 3));
     }
     helper.send_batch(&calls);
@@ -974,25 +976,36 @@ fn inline_metadata_bypasses_paused_read_and_write_drains_all() {
 
 #[test]
 fn inline_metadata_completes_when_all_workers_are_paused() {
+    let workers = pool_size();
     let fixture = Fixture::new("saturated-metadata", |src| {
         fs::write(src.join("file"), b"xyz").unwrap();
+        for i in 0..(workers - 1) {
+            fs::write(src.join(format!("sat_{i}")), b"xyz").unwrap();
+        }
         #[cfg(unix)]
         std::os::unix::fs::symlink("file", src.join("link")).unwrap();
     });
     let mut setup = client::Client::connect(fixture.addr, UID, GID);
     let (file, _) = setup.lookup(&fixture.root, b"file").unwrap();
     let (link, _) = setup.lookup(&fixture.root, b"link").unwrap();
+    let sat_handles: Vec<Vec<u8>> = (0..(workers - 1))
+        .map(|i| {
+            setup
+                .lookup(&fixture.root, format!("sat_{i}").as_bytes())
+                .unwrap()
+                .0
+        })
+        .collect();
     drop(setup);
 
-    let workers = pool_size();
     let read_gate = Gate::new(Some(workers));
     let _guard = GateGuard(vec![read_gate.clone()]);
     fixture.state.reset_read_gate(Some(read_gate.clone()));
 
-    // First, saturate workers - 1 on a helper connection, then pause the last
-    // worker on `active_conn` so `active_conn` has `active == 1 > 0` AND zero
-    // free workers exist in the pool.
-    let mut helper = saturate_workers(fixture.addr, &file, workers - 1, &read_gate);
+    // First, saturate workers - 1 on distinct handles via a helper connection,
+    // then pause the last worker on `active_conn` so `active_conn` has
+    // `active == 1 > 0` AND zero free workers exist in the pool.
+    let mut helper = saturate_workers(fixture.addr, &sat_handles, &read_gate);
     let mut active_conn = RawClient::connect(fixture.addr);
     active_conn.send(&encode_read(100, &file, 0, 3));
     assert!(read_gate.wait_entered(workers, DEADLINE));
@@ -1055,11 +1068,23 @@ fn inline_metadata_completes_when_all_workers_are_paused() {
 
 #[test]
 fn parallel_window_does_not_push_idle_metadata_into_saturated_pool() {
+    let workers = pool_size();
     let fixture = Fixture::new("no-parallel-window", |src| {
         fs::write(src.join("file"), b"win").unwrap();
+        for i in 0..workers {
+            fs::write(src.join(format!("sat_{i}")), b"win").unwrap();
+        }
     });
     let mut setup = client::Client::connect(fixture.addr, UID, GID);
     let (file, _) = setup.lookup(&fixture.root, b"file").unwrap();
+    let sat_handles: Vec<Vec<u8>> = (0..workers)
+        .map(|i| {
+            setup
+                .lookup(&fixture.root, format!("sat_{i}").as_bytes())
+                .unwrap()
+                .0
+        })
+        .collect();
     drop(setup);
 
     // Trigger a pipelined READ burst on `conn` so base sets `parallel_window = 16`,
@@ -1074,12 +1099,11 @@ fn parallel_window_does_not_push_idle_metadata_into_saturated_pool() {
     }
     assert!(got.contains_key(&1) && got.contains_key(&2));
 
-    // Saturate every worker from a second connection.
-    let workers = pool_size();
+    // Saturate every worker from a second connection using distinct handles.
     let read_gate = Gate::new(Some(workers));
     let _guard = GateGuard(vec![read_gate.clone()]);
     fixture.state.reset_read_gate(Some(read_gate.clone()));
-    let mut helper = saturate_workers(fixture.addr, &file, workers, &read_gate);
+    let mut helper = saturate_workers(fixture.addr, &sat_handles, &read_gate);
 
     // On fix: `conn` runs GETATTR/LOOKUP/ACCESS inline because active == 0.
     // On base: `parallel_window > 0` dispatches them to the saturated pool.
@@ -1196,15 +1220,28 @@ fn concurrent_large_read_and_inline_metadata_preserve_frames() {
 
 #[test]
 fn inflight_cap_32_blocks_then_wakes_and_write_drains_before_mutating() {
+    let total_reads = MAX_INFLIGHT + 1;
     let fixture = Fixture::new("cap-32", |src| {
         fs::write(src.join("file"), b"0123456789").unwrap();
+        for i in 1..total_reads {
+            fs::write(src.join(format!("f{i:02}")), b"0123456789").unwrap();
+        }
     });
     let mut setup = client::Client::connect(fixture.addr, UID, GID);
     let (file, _) = setup.lookup(&fixture.root, b"file").unwrap();
+    let mut read_handles = Vec::with_capacity(total_reads);
+    read_handles.push(file.clone());
+    for i in 1..total_reads {
+        read_handles.push(
+            setup
+                .lookup(&fixture.root, format!("f{i:02}").as_bytes())
+                .unwrap()
+                .0,
+        );
+    }
     drop(setup);
 
     let workers = pool_size();
-    let total_reads = MAX_INFLIGHT + 1;
     let read_gate = Gate::new(Some(total_reads));
     let _guard = GateGuard(vec![read_gate.clone()]);
     fixture.state.reset_read_gate(Some(read_gate.clone()));
@@ -1212,9 +1249,10 @@ fn inflight_cap_32_blocks_then_wakes_and_write_drains_before_mutating() {
     let mutate_rx = fixture.state.subscribe_mutate();
 
     let mut conn = RawClient::connect(fixture.addr);
-    // Fill the per-connection inflight window to exactly MAX_INFLIGHT (32).
+    // Fill the per-connection inflight window to exactly MAX_INFLIGHT (32)
+    // across distinct handles so all workers enter read_visit concurrently.
     let initial: Vec<Vec<u8>> = (1..=MAX_INFLIGHT as u32)
-        .map(|xid| encode_read(xid, &file, 0, 10))
+        .map(|xid| encode_read(xid, &read_handles[(xid - 1) as usize], 0, 10))
         .collect();
     conn.send_batch(&initial);
     assert!(
@@ -1225,7 +1263,10 @@ fn inflight_cap_32_blocks_then_wakes_and_write_drains_before_mutating() {
     // Send READ #33 (blocks in inflight.acquire() at count == 32) followed by
     // inline GETATTR #34. While all 32 slots are occupied, GETATTR #34 cannot be
     // read by the connection thread yet.
-    conn.send_batch(&[encode_read(33, &file, 0, 10), encode_getattr(34, &file)]);
+    conn.send_batch(&[
+        encode_read(33, &read_handles[MAX_INFLIGHT], 0, 10),
+        encode_getattr(34, &file),
+    ]);
     assert!(
         getattr_rx.recv_timeout(HOLD_CHECK).is_err(),
         "GETATTR #34 should wait behind READ #33 while inflight == MAX_INFLIGHT"
@@ -1299,14 +1340,27 @@ fn inflight_cap_32_blocks_then_wakes_and_write_drains_before_mutating() {
 
 #[test]
 fn remove_drains_32_inflight_reads_and_never_hangs() {
+    let workers = pool_size();
     let fixture = Fixture::new("cap-32-remove", |src| {
         fs::write(src.join("victim"), b"keep-me").unwrap();
+        for i in 1..workers {
+            fs::write(src.join(format!("keep_{i}")), b"keep-me").unwrap();
+        }
     });
     let mut setup = client::Client::connect(fixture.addr, UID, GID);
     let (file, _) = setup.lookup(&fixture.root, b"victim").unwrap();
+    let mut handles = Vec::with_capacity(workers);
+    handles.push(file.clone());
+    for i in 1..workers {
+        handles.push(
+            setup
+                .lookup(&fixture.root, format!("keep_{i}").as_bytes())
+                .unwrap()
+                .0,
+        );
+    }
     drop(setup);
 
-    let workers = pool_size();
     let read_gate = Gate::new(Some(workers));
     let _guard = GateGuard(vec![read_gate.clone()]);
     fixture.state.reset_read_gate(Some(read_gate.clone()));
@@ -1314,7 +1368,7 @@ fn remove_drains_32_inflight_reads_and_never_hangs() {
 
     let mut conn = RawClient::connect(fixture.addr);
     let mut batch: Vec<Vec<u8>> = (1..=MAX_INFLIGHT as u32)
-        .map(|xid| encode_read(xid, &file, 0, 7))
+        .map(|xid| encode_read(xid, &handles[(xid - 1) as usize % handles.len()], 0, 7))
         .collect();
     batch.push(encode_remove(33, &fixture.root, b"victim"));
     conn.send_batch(&batch);
@@ -1354,9 +1408,11 @@ fn worker_write_error_shuts_down_socket_and_skips_followup_mutation() {
     let payload = pattern_bytes(0xBEEF, 256 * 1024);
     let fixture = Fixture::new("worker-write-err", |src| {
         fs::write(src.join("file"), &payload).unwrap();
+        fs::write(src.join("file2"), &payload).unwrap();
     });
     let mut setup = client::Client::connect(fixture.addr, UID, GID);
     let (file, _) = setup.lookup(&fixture.root, b"file").unwrap();
+    let (file2, _) = setup.lookup(&fixture.root, b"file2").unwrap();
     drop(setup);
 
     let read_gate = Gate::new(Some(2));
@@ -1364,10 +1420,10 @@ fn worker_write_error_shuts_down_socket_and_skips_followup_mutation() {
     fixture.state.reset_read_gate(Some(read_gate.clone()));
 
     let mut conn = RawClient::connect(fixture.addr);
-    // Queue 2 paused READs followed by a WRITE; the WRITE waits in inflight.drain().
+    // Queue 2 paused READs on distinct handles followed by a WRITE; the WRITE waits in inflight.drain().
     conn.send_batch(&[
         encode_read(1, &file, 0, 256 * 1024),
-        encode_read(2, &file, 0, 256 * 1024),
+        encode_read(2, &file2, 0, 256 * 1024),
         encode_write(3, &file, 0, b"CORRUPTED"),
     ]);
     assert!(read_gate.wait_entered(2, DEADLINE));
@@ -1485,9 +1541,21 @@ fn idle_inline_write_error_exits_connection_cleanly() {
 fn eof_and_server_stop_drain_inflight_and_join_bounded() {
     let fixture = Fixture::new("eof-stop", |src| {
         fs::write(src.join("file"), b"data").unwrap();
+        for i in 1..4 {
+            fs::write(src.join(format!("file{i}")), b"data").unwrap();
+        }
     });
     let mut setup = client::Client::connect(fixture.addr, UID, GID);
     let (file, _) = setup.lookup(&fixture.root, b"file").unwrap();
+    let mut stop_files = vec![file.clone()];
+    for i in 1..4 {
+        stop_files.push(
+            setup
+                .lookup(&fixture.root, format!("file{i}").as_bytes())
+                .unwrap()
+                .0,
+        );
+    }
     drop(setup);
 
     // Part A: client sends graceful EOF (FIN) while a READ worker is paused.
@@ -1502,15 +1570,16 @@ fn eof_and_server_stop_drain_inflight_and_join_bounded() {
     assert!(read_gate_a.wait_completed(1, DEADLINE));
     drop(c_eof);
 
-    // Part B: Server::stop() with multiple connections and paused READs must
-    // wait for drain, release all resources, and join cleanly within deadline.
+    // Part B: Server::stop() with multiple connections and paused READs on
+    // distinct handles must wait for drain, release all resources, and join
+    // cleanly within deadline.
     let read_gate_b = Gate::new(Some(4));
     let _guard_b = GateGuard(vec![read_gate_b.clone()]);
     fixture.state.reset_read_gate(Some(read_gate_b.clone()));
     let mut conns = Vec::new();
-    for i in 0..4u32 {
+    for (i, fh) in stop_files.iter().enumerate() {
         let mut c = RawClient::connect(fixture.addr);
-        c.send(&encode_read(100 + i, &file, 0, 4));
+        c.send(&encode_read(100 + i as u32, fh, 0, 4));
         conns.push(c);
     }
     assert!(read_gate_b.wait_entered(4, DEADLINE));
@@ -1543,8 +1612,11 @@ fn eof_and_server_stop_drain_inflight_and_join_bounded() {
 
 #[test]
 fn lone_readdir_and_readdirplus_run_inline_while_workers_saturated() {
+    let workers = pool_size();
     let fixture = Fixture::new("lone-readdir", |src| {
-        fs::write(src.join("anchor"), b"a").unwrap();
+        for i in 0..workers {
+            fs::write(src.join(format!("anchor_{i}")), b"a").unwrap();
+        }
         let dir = src.join("sub");
         fs::create_dir_all(&dir).unwrap();
         for i in 0..5 {
@@ -1552,15 +1624,21 @@ fn lone_readdir_and_readdirplus_run_inline_while_workers_saturated() {
         }
     });
     let mut setup = client::Client::connect(fixture.addr, UID, GID);
-    let (anchor, _) = setup.lookup(&fixture.root, b"anchor").unwrap();
+    let anchors: Vec<Vec<u8>> = (0..workers)
+        .map(|i| {
+            setup
+                .lookup(&fixture.root, format!("anchor_{i}").as_bytes())
+                .unwrap()
+                .0
+        })
+        .collect();
     let (sub, _) = setup.lookup(&fixture.root, b"sub").unwrap();
     drop(setup);
 
-    let workers = pool_size();
     let read_gate = Gate::new(Some(workers));
     let _guard = GateGuard(vec![read_gate.clone()]);
     fixture.state.reset_read_gate(Some(read_gate.clone()));
-    let mut helper = saturate_workers(fixture.addr, &anchor, workers, &read_gate);
+    let mut helper = saturate_workers(fixture.addr, &anchors, &read_gate);
 
     // Fresh connection (active == 0, no buffered record): lone READDIR and
     // lone READDIRPLUS must run inline on the connection thread even though

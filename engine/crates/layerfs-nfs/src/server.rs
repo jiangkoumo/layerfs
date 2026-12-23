@@ -1,21 +1,28 @@
 //! One export on one loopback TCP listener: MOUNT and NFS on the same port.
 //!
 //! `READ` calls (and pipelined `READDIR`/`READDIRPLUS` calls) run on a lazy
-//! bounded worker pool; lightweight metadata reads run inline on the connection
-//! thread without draining workers, and mutating calls drain in-flight workers
-//! and release publication tickets only after the reply is sent.
+//! bounded worker pool; `READ` calls for the same filehandle are serialized
+//! in FIFO order (continued in-place on the same worker) while distinct
+//! filehandles run in parallel across the pool. Lightweight metadata reads
+//! run inline on the connection thread without draining workers, and mutating
+//! calls drain in-flight workers and release publication tickets only after
+//! the reply is sent.
 use crate::{
     kernel::{mutation::Tickets, Kernel, Released},
     procedures::{
         mount,
         program::{self, Policy},
     },
-    protocol::rpc::{self, Accept, Refused},
+    protocol::{
+        handle::HANDLE_BYTES,
+        rpc::{self, Accept, Refused},
+        xdr,
+    },
 };
 use layerfs_overlay::KernelMount;
 use layerfs_vfs::ports::mount::MountServices;
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, HashSet, VecDeque},
     io,
     net::{Shutdown, SocketAddr, TcpListener, TcpStream},
     sync::{
@@ -160,58 +167,135 @@ impl Refresher {
     }
 }
 
+type FhKey = [u8; HANDLE_BYTES];
+
 struct Job {
     shared: Arc<Shared>,
     record: Vec<u8>,
+    fh: Option<FhKey>,
     writer: Arc<Mutex<TcpStream>>,
     write_err: Arc<AtomicBool>,
     inflight: InflightGuard,
 }
 
+struct QueueState {
+    ready: VecDeque<Job>,
+    busy_fh: HashSet<FhKey>,
+    deferred: HashMap<FhKey, VecDeque<Job>>,
+    closed: bool,
+}
+
 struct JobQueue {
-    state: Mutex<(VecDeque<Job>, bool)>,
+    state: Mutex<QueueState>,
     cv: Condvar,
 }
 impl JobQueue {
     fn new() -> Self {
         Self {
-            state: Mutex::new((VecDeque::new(), false)),
+            state: Mutex::new(QueueState {
+                ready: VecDeque::new(),
+                busy_fh: HashSet::new(),
+                deferred: HashMap::new(),
+                closed: false,
+            }),
             cv: Condvar::new(),
         }
     }
     fn push(&self, job: Job) {
-        let mut guard = self
+        let mut state = self
             .state
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
-        guard.0.push_back(job);
+        if let Some(fh) = job.fh {
+            if state.busy_fh.contains(&fh) {
+                state.deferred.entry(fh).or_default().push_back(job);
+                return;
+            }
+            state.busy_fh.insert(fh);
+        }
+        state.ready.push_back(job);
         self.cv.notify_one();
     }
     fn pop(&self) -> Option<Job> {
-        let mut guard = self
+        let mut state = self
             .state
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
         loop {
-            if let Some(job) = guard.0.pop_front() {
+            if let Some(job) = state.ready.pop_front() {
                 return Some(job);
             }
-            if guard.1 {
+            if state.closed && state.busy_fh.is_empty() {
                 return None;
             }
-            guard = self
+            state = self
                 .cv
-                .wait(guard)
+                .wait(state)
                 .unwrap_or_else(|poison| poison.into_inner());
         }
     }
-    fn close(&self) {
-        let mut guard = self
+    fn advance_lane(&self, fh: &FhKey, must_yield: bool, yield_if_ready: bool) -> Option<Job> {
+        let mut state = self
             .state
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
-        guard.1 = true;
+        if let Some(queue) = state.deferred.get_mut(fh) {
+            if let Some(next) = queue.pop_front() {
+                if queue.is_empty() {
+                    state.deferred.remove(fh);
+                }
+                if must_yield || (yield_if_ready && !state.ready.is_empty()) {
+                    state.ready.push_back(next);
+                    self.cv.notify_one();
+                    return None;
+                }
+                return Some(next);
+            }
+            state.deferred.remove(fh);
+        }
+        state.busy_fh.remove(fh);
+        if state.closed && state.busy_fh.is_empty() {
+            self.cv.notify_all();
+        }
+        None
+    }
+    fn close(&self) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        state.closed = true;
         self.cv.notify_all();
+    }
+}
+
+struct FhLaneGuard<'a> {
+    queue: &'a JobQueue,
+    fh: Option<FhKey>,
+}
+impl<'a> FhLaneGuard<'a> {
+    fn new(queue: &'a JobQueue, fh: FhKey) -> Self {
+        Self {
+            queue,
+            fh: Some(fh),
+        }
+    }
+    fn take_next(&mut self, yield_if_ready: bool) -> Option<Job> {
+        let fh = self.fh?;
+        match self.queue.advance_lane(&fh, false, yield_if_ready) {
+            Some(next) => Some(next),
+            None => {
+                self.fh = None;
+                None
+            }
+        }
+    }
+}
+impl Drop for FhLaneGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(fh) = self.fh.take() {
+            let _ = self.queue.advance_lane(&fh, true, false);
+        }
     }
 }
 
@@ -397,12 +481,25 @@ fn run_job(job: Job) {
 }
 
 fn worker_loop(queue: Arc<JobQueue>) {
-    while let Some(job) = queue.pop() {
-        run_job(job);
+    while let Some(mut job) = queue.pop() {
+        let mut lane = job.fh.map(|fh| FhLaneGuard::new(&queue, fh));
+        let mut streak = 0usize;
+        loop {
+            run_job(job);
+            streak += 1;
+            let Some(next) = lane
+                .as_mut()
+                .and_then(|guard| guard.take_next(streak >= LANE_YIELD_AFTER))
+            else {
+                break;
+            };
+            job = next;
+        }
     }
 }
 
 const MAX_INFLIGHT: usize = 32;
+const LANE_YIELD_AFTER: usize = MAX_INFLIGHT;
 const MAX_CONNECTIONS: usize = 32;
 const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(100);
 
@@ -604,6 +701,16 @@ fn accept_loop(listener: &TcpListener, shared: &Arc<Shared>) {
         }
     }
 }
+fn peek_read_fh(record: &[u8]) -> Option<FhKey> {
+    let mut reader = xdr::Reader::new(record.get(24..)?);
+    let _cred_flavor = reader.u32().ok()?;
+    let _cred_body = reader.opaque(400).ok()?;
+    let _verf_flavor = reader.u32().ok()?;
+    let _verf_body = reader.opaque(400).ok()?;
+    let fh = reader.opaque(64).ok()?;
+    fh.try_into().ok()
+}
+
 fn is_read_only_nfs(record: &[u8]) -> Option<u32> {
     match rpc::peek_call_key(record) {
         Some((
@@ -636,10 +743,16 @@ fn connection(mut stream: TcpStream, shared: Arc<Shared>) {
             let dispatch = proc == 6
                 || (matches!(proc, 16 | 17) && (records.has_buffered() || inflight.active() > 0));
             if dispatch {
+                let fh = if proc == 6 {
+                    peek_read_fh(&record)
+                } else {
+                    None
+                };
                 let ticket = inflight.acquire();
                 if let Err(job) = shared.workers.submit(Job {
                     shared: shared.clone(),
                     record,
+                    fh,
                     writer: writer.clone(),
                     write_err: write_err.clone(),
                     inflight: ticket,
